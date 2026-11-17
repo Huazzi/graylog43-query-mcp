@@ -12,7 +12,7 @@ GET /api/search/universal/relative
 
 - `get_system_info`：验证连接并读取 Graylog 报告的版本。
 - `list_allowed_streams`：列出当前进程允许使用的逻辑 Stream。
-- `search_stream`：按相对时间窗（`range_seconds`）查询一个允许的 Stream，仅返回 `timestamp`、`source`、`level`、`app_name` 和 `message`。
+- `search_stream`：按相对时间窗（`range_seconds`）查询一个允许的 Stream，仅返回 `timestamp`、`source`、`level`、`app_name`、`message` 和 `full_message`。
 - `search_stream_absolute`：按绝对时间窗（`from`/`to`，ISO 8601）查询一个允许的 Stream，返回字段与 `search_stream` 一致。
 
 一个 MCP 进程只加载一个环境：
@@ -163,9 +163,9 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 - `offset` 最大为 1000。
 - 查询字符串最大为 1024 个字符。
 - Stream ID 由服务端根据 `stream_key` 映射，调用方不能传入或覆盖 Graylog `filter`。
-- 排序固定为 `timestamp:desc`，`decorate=false`，返回字段固定为五项。
+- 排序固定为 `timestamp:desc`，`decorate=false`，返回字段固定为六项。
 - HTTP 超时为 20 秒；错误结果不会包含 Graylog 原始响应体，避免日志内容泄漏。
-- `message_max_chars` 默认 1024，`0` 表示不截断；`message` 字段超过该长度时截断并追加 `…`，其余字段不截断。
+- `message_max_chars` 默认 8192，`0` 表示不截断；`message` 和 `full_message` 分别超过该长度时截断并追加 `…`，其余字段不截断。字段缺失时返回 `null`。
 - `search_stream_absolute` 的窗口（`to - from`）上限与相对查询一致，`from`/`to` 都不可晚于当前时间，且 `from` 必须早于 `to`。
 
 ## 诊断与日志
@@ -184,7 +184,7 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 
 - `offset` 被 Graylog 服务端封顶为 1000；需要超过 1000 条结果时，请收窄查询条件或缩小时间窗。
 - Graylog 4.3 已移除旧版聚合接口（`/search/universal/relative/terms`、`stats`、`histogram`，自 4.0 起），本项目因此不提供按字段统计、直方图等聚合工具；相关能力需要 Graylog Views API，不在本项目范围内。
-- 消息默认按 `message_max_chars` 截断以控制上下文占用；需要完整日志时传入 `message_max_chars=0`。
+- 消息和异常栈默认按 `message_max_chars` 截断以控制上下文占用；需要完整日志时传入 `message_max_chars=0`。
 
 ## 网络安全
 

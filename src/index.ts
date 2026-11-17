@@ -74,7 +74,7 @@ function createServer(): McpServer {
     {
       title: "搜索允许的 Graylog Stream",
       description:
-        "通过 Graylog 4.3 的 JSON 消息 API 搜索一个允许的 Stream。结果按时间倒序，仅包含 timestamp、source、level、app_name 和 message 字段。",
+        "通过 Graylog 4.3 的 JSON 消息 API 搜索一个允许的 Stream。结果按时间倒序，仅包含 timestamp、source、level、app_name、message 和 full_message 字段。",
       inputSchema: z.object({
         stream_key: streamKeySchema.describe("list_allowed_streams 返回的逻辑 Stream key。"),
         query: z.string().max(1_024).optional().describe("Graylog/Lucene 查询语句。默认为 *。"),
@@ -87,7 +87,7 @@ function createServer(): McpServer {
           .min(0)
           .max(MAX_MESSAGE_MAX_CHARS)
           .optional()
-          .describe("每个消息字段的最大字符数。0 表示不截断。"),
+          .describe("message 和 full_message 各自的最大字符数，默认 8192。0 表示不截断。"),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
@@ -106,7 +106,7 @@ function createServer(): McpServer {
     {
       title: "按绝对时间窗口搜索允许的 Graylog Stream",
       description:
-        "通过 Graylog 4.3 的 JSON 消息 API，使用绝对的 from/to 时间窗口搜索一个允许的 Stream。结果按时间倒序，仅包含 timestamp、source、level、app_name 和 message 字段。",
+        "通过 Graylog 4.3 的 JSON 消息 API，使用绝对的 from/to 时间窗口搜索一个允许的 Stream。结果按时间倒序，仅包含 timestamp、source、level、app_name、message 和 full_message 字段。",
       inputSchema: z.object({
         stream_key: streamKeySchema.describe("list_allowed_streams 返回的逻辑 Stream key。"),
         from: z.string().describe("ISO 8601 格式的开始时间戳，例如 2026-08-14T10:00:00.000Z。"),
@@ -120,7 +120,7 @@ function createServer(): McpServer {
           .min(0)
           .max(MAX_MESSAGE_MAX_CHARS)
           .optional()
-          .describe("每个消息字段的最大字符数。0 表示不截断。"),
+          .describe("message 和 full_message 各自的最大字符数，默认 8192。0 表示不截断。"),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },

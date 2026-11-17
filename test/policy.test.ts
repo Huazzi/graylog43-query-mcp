@@ -10,7 +10,7 @@ test("applies the confirmed defaults for each profile", () => {
     rangeSeconds: 5_400,
     limit: 50,
     offset: 0,
-    messageMaxChars: 1_024,
+    messageMaxChars: 8_192,
   });
   assert.deepEqual(normalizeSearch("prd", { stream_key: "prd_workflow" }), {
     streamKey: "prd_workflow",
@@ -18,7 +18,7 @@ test("applies the confirmed defaults for each profile", () => {
     rangeSeconds: 3_600,
     limit: 50,
     offset: 0,
-    messageMaxChars: 1_024,
+    messageMaxChars: 8_192,
   });
 });
 
@@ -77,7 +77,7 @@ test("absolute search normalizes from/to and applies defaults", () => {
       to: "2026-08-14T01:00:00.000Z",
       limit: 50,
       offset: 0,
-      messageMaxChars: 1_024,
+      messageMaxChars: 8_192,
     },
   );
 });

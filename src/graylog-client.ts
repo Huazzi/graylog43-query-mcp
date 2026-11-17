@@ -2,7 +2,7 @@ import type { ServerConfig } from "./config.js";
 import { createLogger, type Logger } from "./logger.js";
 import type { NormalizedAbsoluteSearch, NormalizedSearch, StreamKey } from "./policy.js";
 
-const SEARCH_FIELDS = ["timestamp", "source", "level", "app_name", "message"] as const;
+const SEARCH_FIELDS = ["timestamp", "source", "level", "app_name", "message", "full_message"] as const;
 
 type GraylogMessage = {
   timestamp?: unknown;
@@ -10,6 +10,7 @@ type GraylogMessage = {
   level?: unknown;
   app_name?: unknown;
   message?: unknown;
+  full_message?: unknown;
 };
 
 type GraylogSearchResponse = {
@@ -34,6 +35,7 @@ export type SearchResult = {
     level: number | null;
     app_name: string | null;
     message: string | null;
+    full_message: string | null;
   }>;
 };
 
@@ -153,6 +155,7 @@ export class GraylogClient {
       level: readNumber(message.level),
       app_name: readString(message.app_name),
       message: truncateMessage(readString(message.message), search.messageMaxChars),
+      full_message: truncateMessage(readString(message.full_message), search.messageMaxChars),
     }));
 
     return {

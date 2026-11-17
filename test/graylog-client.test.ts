@@ -35,6 +35,7 @@ test("search uses the fixed JSON endpoint, Stream filter, and field allowlist", 
           level: 4,
           app_name: "example-app",
           message: "example-message",
+          full_message: "example-message\nError: example\n    at example",
           _id: "must-not-leak",
         },
       }],
@@ -58,7 +59,7 @@ test("search uses the fixed JSON endpoint, Stream filter, and field allowlist", 
   assert.equal(capturedUrl?.searchParams.get("filter"), "streams:precision-stream");
   assert.equal(
     capturedUrl?.searchParams.get("fields"),
-    "timestamp,source,level,app_name,message",
+    "timestamp,source,level,app_name,message,full_message",
   );
   assert.equal(capturedUrl?.searchParams.get("decorate"), "false");
   assert.equal(capturedHeaders?.get("Accept"), "application/json");
@@ -68,11 +69,13 @@ test("search uses the fixed JSON endpoint, Stream filter, and field allowlist", 
   );
   assert.deepEqual(Object.keys(result.messages[0] ?? {}).sort(), [
     "app_name",
+    "full_message",
     "level",
     "message",
     "source",
     "timestamp",
   ]);
+  assert.match(result.messages[0]?.full_message ?? "", /Error: example/);
   assert.equal(JSON.stringify(result).includes("must-not-leak"), false);
 });
 
@@ -107,6 +110,7 @@ test("absolute search uses the absolute endpoint with from/to instead of range",
   assert.equal(capturedUrl?.searchParams.get("to"), "2026-08-14T01:00:00.000Z");
   assert.equal(capturedUrl?.searchParams.has("range"), false);
   assert.equal(capturedUrl?.searchParams.get("filter"), "streams:precision-stream");
+  assert.equal(capturedUrl?.searchParams.get("fields"), "timestamp,source,level,app_name,message,full_message");
 });
 
 test("truncates message fields according to message_max_chars", async () => {
@@ -123,6 +127,7 @@ test("truncates message fields according to message_max_chars", async () => {
               level: 4,
               app_name: "example-app",
               message: messageIsNull ? null : messageText,
+              full_message: messageIsNull ? null : messageText,
             },
           },
         ],
@@ -140,6 +145,8 @@ test("truncates message fields according to message_max_chars", async () => {
   };
 
   messageText = "x".repeat(50);
+  assert.equal((await client.search({ ...base, messageMaxChars: 10 })).messages[0]?.full_message, `${"x".repeat(10)}…`);
+  assert.equal((await client.search({ ...base, messageMaxChars: 0 })).messages[0]?.full_message, messageText);
   assert.equal(
     (await client.search({ ...base, messageMaxChars: 10 })).messages[0]?.message,
     `${"x".repeat(10)}…`,
@@ -158,6 +165,7 @@ test("truncates message fields according to message_max_chars", async () => {
   );
 
   messageIsNull = true;
+  assert.equal((await client.search({ ...base, messageMaxChars: 10 })).messages[0]?.full_message, null);
   assert.equal(
     (await client.search({ ...base, messageMaxChars: 10 })).messages[0]?.message,
     null,

@@ -53,7 +53,7 @@ export const POLICIES: Record<Profile, SearchPolicy> = {
   },
 };
 
-export const DEFAULT_MESSAGE_MAX_CHARS = 1_024;
+export const DEFAULT_MESSAGE_MAX_CHARS = 8_192;
 export const MAX_MESSAGE_MAX_CHARS = 100_000;
 
 export const STREAM_METADATA: Record<StreamKey, { title: string; profile: Profile }> = {

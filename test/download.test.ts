@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import type { ServerConfig } from "../src/config.js";
 import { chunkWindows, downloadMessages, parseArgs, readNdJsonLines, resolveStreamKey } from "../src/download.js";
@@ -167,7 +170,7 @@ test("readNdJsonLines yields non-empty lines from a response body", async () => 
   assert.deepEqual(lines, ['{"_id":"a"}', '{"_id":"b"}']);
 });
 
-test("downloadMessages dedups by _id across chunks and writes JSONL", async () => {
+test("downloadMessages dedups across chunks and publishes only complete JSONL", async () => {
   const dir = await mkdtemp(join(tmpdir(), "graylog-dl-"));
   const outPath = join(dir, "out.jsonl");
   const config: ServerConfig = {
@@ -222,7 +225,61 @@ test("downloadMessages dedups by _id across chunks and writes JSONL", async () =
       .map((line) => (JSON.parse(line) as { _id: string })._id)
       .sort();
     assert.deepEqual(ids, ["a", "b", "c"]);
+    await assert.rejects(readFile(`${outPath}.part`), { code: "ENOENT" });
+
+    let retryCalls = 0;
+    let targetDuringDownload: string | undefined;
+    const failingClient = new GraylogClient(config, async () => {
+      retryCalls += 1;
+      if (retryCalls === 3) {
+        targetDuringDownload = await readFile(outPath, "utf8");
+        return new Response("upstream error", { status: 503 });
+      }
+      return new Response('{"_id":"new"}\n', { status: 200 });
+    }, new Logger("error"));
+    const options = {
+      streamKey: "tst_precision",
+      query: "*",
+      fromMs: from,
+      toMs: from + 120_000,
+      chunkMinutes: 1,
+      dedup: true,
+      outPath,
+    } as const;
+    await assert.rejects(downloadMessages(failingClient, options, new Logger("error")), /HTTP 503/);
+    assert.equal(targetDuringDownload, content);
+    assert.equal(await readFile(outPath, "utf8"), content);
+    await assert.rejects(readFile(`${outPath}.part`), { code: "ENOENT" });
+
+    await writeFile(`${outPath}.part`, "another download\n", { flag: "wx" });
+    await assert.rejects(downloadMessages(client, options, new Logger("error")), { code: "EEXIST" });
+    assert.equal(await readFile(`${outPath}.part`, "utf8"), "another download\n");
+    assert.equal(await readFile(outPath, "utf8"), content);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("download CLI uses the stream key once in the default filename", async (context) => {
+  const dir = await mkdtemp(join(tmpdir(), "graylog-dl-"));
+  context.after(() => rm(dir, { recursive: true, force: true }));
+  const record = '{"_id":"downloaded"}\n';
+  const mockFetch = `globalThis.fetch = async () => new Response(${JSON.stringify(record)});`;
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    "--import", `data:text/javascript,${encodeURIComponent(mockFetch)}`,
+    fileURLToPath(new URL("../dist/download.js", import.meta.url)),
+    "tst", "precision", "--from", "2026-08-14T10:00:00Z", "--to", "2026-08-14T11:00:00Z",
+  ], {
+    cwd: dir,
+    env: {
+      ...process.env,
+      GRAYLOG_TST_BASE_URL: "http://graylog.invalid:9000",
+      GRAYLOG_TST_TOKEN: "test-token",
+      GRAYLOG_TST_PRECISION_STREAM_ID: "p",
+      GRAYLOG_TST_WORKFLOW_STREAM_ID: "w",
+    },
+  });
+  const file = join("downloads", "tst_precision-20260814T100000Z-20260814T110000Z.jsonl");
+  assert.deepEqual(JSON.parse(stdout), { file, total: 1, deduped: 0, windows: 1 });
+  assert.equal(await readFile(join(dir, file), "utf8"), record);
 });

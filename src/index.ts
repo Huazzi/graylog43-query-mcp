@@ -48,7 +48,13 @@ function createServer(): McpServer {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
-    async () => toolResult(await graylog.getSystemInfo()),
+    async () => {
+      try {
+        return toolResult(await graylog.getSystemInfo());
+      } catch (error) {
+        return toolError(error);
+      }
+    },
   );
 
   server.registerTool(
@@ -109,8 +115,8 @@ function createServer(): McpServer {
         "通过 Graylog 4.3 的 JSON 消息 API，使用绝对的 from/to 时间窗口搜索一个允许的 Stream。结果按时间倒序，仅包含 timestamp、source、level、app_name、message 和 full_message 字段。",
       inputSchema: z.object({
         stream_key: streamKeySchema.describe("list_allowed_streams 返回的逻辑 Stream key。"),
-        from: z.string().describe("ISO 8601 格式的开始时间戳，例如 2026-08-14T10:00:00.000Z。"),
-        to: z.string().optional().describe("ISO 8601 格式的结束时间戳。默认为当前时间。"),
+        from: z.string().describe("带时区的 ISO 8601 开始时间戳，例如 2026-08-14T10:00:00.000Z。"),
+        to: z.string().optional().describe("带时区的 ISO 8601 结束时间戳。默认为当前时间。"),
         query: z.string().max(1_024).optional().describe("Graylog/Lucene 查询语句。默认为 *。"),
         limit: z.number().int().positive().optional().describe("返回的最大消息条数。"),
         offset: z.number().int().nonnegative().optional().describe("结果偏移量，上限由服务器决定。"),

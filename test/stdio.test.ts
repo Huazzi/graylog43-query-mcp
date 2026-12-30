@@ -6,8 +6,19 @@ import { fileURLToPath } from "node:url";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-test("stdio server exposes only the four read-only tools", async (context) => {
-  const child = spawn(process.execPath, [resolve(projectRoot, "dist/index.js"), "--profile", "tst"], {
+test("stdio exposes only four read-only tools and keeps system info errors private", async (context) => {
+  const mockFetch = `
+    const responses = [
+      new Response("private upstream body", { status: 503 }),
+      new Response("private upstream body"),
+      Response.json({ version: "4.3.0", extra: "private upstream body" }),
+    ];
+    globalThis.fetch = async () => responses.shift();
+  `;
+  const child = spawn(process.execPath, [
+    "--import", `data:text/javascript,${encodeURIComponent(mockFetch)}`,
+    resolve(projectRoot, "dist/index.js"), "--profile", "tst",
+  ], {
     cwd: projectRoot,
     env: {
       ...process.env,
@@ -20,6 +31,10 @@ test("stdio server exposes only the four read-only tools", async (context) => {
   });
 
   context.after(() => child.kill());
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
   const rpc = createRpcClient(child);
 
   await rpc.request("initialize", {
@@ -44,6 +59,18 @@ test("stdio server exposes only the four read-only tools", async (context) => {
   }) as { content: Array<{ type: string; text: string }> };
   const payload = JSON.parse(called.content[0]?.text ?? "null") as { streams: unknown[] };
   assert.equal(payload.streams.length, 2);
+
+  const getSystemInfo = () => rpc.request("tools/call", { name: "get_system_info", arguments: {} });
+  for (const text of ["Graylog request failed with HTTP 503.", "Graylog returned an invalid JSON response."]) {
+    assert.deepEqual(await getSystemInfo(), {
+      content: [{ type: "text", text }],
+      isError: true,
+    });
+  }
+  assert.deepEqual(await getSystemInfo(), {
+    content: [{ type: "text", text: JSON.stringify({ profile: "tst", version: "4.3.0" }) }],
+  });
+  assert.doesNotMatch(stderr, /private upstream body/);
 });
 
 function createRpcClient(child: ReturnType<typeof spawn>) {

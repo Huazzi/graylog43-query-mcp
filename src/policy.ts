@@ -101,12 +101,7 @@ export function normalizeSearch(profile: Profile, input: SearchArguments): Norma
   const policy = POLICIES[profile];
   const rangeSeconds = input.range_seconds ?? policy.defaultRangeSeconds;
   assertIntegerInRange("range_seconds", rangeSeconds, 1, policy.maxRangeSeconds);
-
-  if (query === "*" && rangeSeconds > policy.maxWildcardRangeSeconds) {
-    throw new Error(
-      `query=* is limited to ${policy.maxWildcardRangeSeconds} seconds for profile ${profile}. Add a query condition to search a longer time range.`,
-    );
-  }
+  assertWildcardWindow(profile, query, rangeSeconds * 1_000);
 
   const limit = input.limit ?? policy.defaultLimit;
   assertIntegerInRange("limit", limit, 1, policy.maxLimit);
@@ -145,17 +140,13 @@ export function normalizeAbsoluteSearch(profile: Profile, input: AbsoluteSearchA
   }
 
   const policy = POLICIES[profile];
-  const windowSeconds = Math.floor((to - from) / 1_000);
-  if (windowSeconds > policy.maxRangeSeconds) {
+  const windowMs = to - from;
+  if (windowMs > policy.maxRangeSeconds * 1_000) {
     throw new Error(
       `The from/to window must not exceed ${policy.maxRangeSeconds} seconds for profile ${profile}.`,
     );
   }
-  if (query === "*" && windowSeconds > policy.maxWildcardRangeSeconds) {
-    throw new Error(
-      `query=* is limited to ${policy.maxWildcardRangeSeconds} seconds for profile ${profile}. Add a query condition to search a longer time range.`,
-    );
-  }
+  assertWildcardWindow(profile, query, windowMs);
 
   const limit = input.limit ?? policy.defaultLimit;
   assertIntegerInRange("limit", limit, 1, policy.maxLimit);
@@ -177,12 +168,42 @@ export function normalizeAbsoluteSearch(profile: Profile, input: AbsoluteSearchA
   };
 }
 
-function parseTimestamp(name: string, value: string): number {
-  const milliseconds = Date.parse(value);
-  if (Number.isNaN(milliseconds)) {
-    throw new Error(`${name} must be a valid ISO 8601 timestamp.`);
+function assertWildcardWindow(profile: Profile, query: string, windowMs: number): void {
+  const maxSeconds = POLICIES[profile].maxWildcardRangeSeconds;
+  if (windowMs > maxSeconds * 1_000 && isStandaloneWildcard(query)) {
+    throw new Error(
+      `query=* and standalone field wildcards are limited to ${maxSeconds} seconds for profile ${profile}. Add a query condition to search a longer time range.`,
+    );
   }
-  return milliseconds;
+}
+
+function isStandaloneWildcard(query: string): boolean {
+  const expression = stripParentheses(query);
+  const value = expression.replace(/^(?:\*|[\p{L}\p{N}_.@][\p{L}\p{N}_.@-]*)\s*:\s*/u, "");
+  return stripParentheses(value) === "*";
+}
+
+function stripParentheses(expression: string): string {
+  while (expression.startsWith("(") && expression.endsWith(")")) {
+    expression = expression.slice(1, -1).trim();
+  }
+  return expression;
+}
+
+const ISO_TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:(?:0\d|1[0-3]):?[0-5]\d|14:?00))$/;
+
+export function parseTimestamp(name: string, value: string): number {
+  const date = ISO_TIMESTAMP.exec(value)?.[1];
+  if (date !== undefined) {
+    // Check the local calendar date before applying the offset. Date.parse can roll invalid days forward.
+    const midnight = new Date(`${date}T00:00:00Z`);
+    const milliseconds = Date.parse(value);
+    if (Number.isFinite(milliseconds) && midnight.getUTCDate() === Number(date.slice(-2))) {
+      return milliseconds;
+    }
+  }
+  throw new Error(`${name} must be a valid ISO 8601 timestamp with a timezone (Z or a numeric offset).`);
 }
 
 function assertIntegerInRange(name: string, value: number, min: number, max: number): void {

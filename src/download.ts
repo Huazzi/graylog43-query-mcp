@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /// <reference types="node" />
-import { createWriteStream, type WriteStream } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 
 import { loadConfig } from "./config.js";
@@ -225,12 +225,11 @@ export async function downloadMessages(
   const windows = chunkWindows(fromMs, toMs, chunkMinutes * 60_000);
   await mkdir(dirname(outPath), { recursive: true });
 
-  const writer = createWriteStream(outPath);
   const seen = new Set<string>();
   let total = 0;
   let deduped = 0;
 
-  try {
+  async function* exportLines(): AsyncGenerator<string> {
     for (const window of windows) {
       const body = await client.exportMessages({ ...queryForExport, from: window.from, to: window.to });
       for await (const line of readNdJsonLines(body)) {
@@ -247,15 +246,21 @@ export async function downloadMessages(
           }
           seen.add(id);
         }
-        await writeLine(writer, line);
+        yield `${line}\n`;
         total += 1;
       }
       logger.info("Downloaded chunk.", { from: window.from, to: window.to });
     }
-  } finally {
-    await new Promise<void>((resolve) => {
-      writer.end(resolve);
-    });
+  }
+
+  const partPath = `${outPath}.part`;
+  const file = await open(partPath, "wx");
+  try {
+    await pipeline(exportLines(), file.createWriteStream());
+    await rename(partPath, outPath);
+  } catch (error) {
+    await rm(partPath, { force: true });
+    throw error;
   }
 
   return { file: outPath, total, deduped, windows: windows.length };
@@ -285,9 +290,9 @@ function parseIso(value: string, name: string): number {
   return milliseconds;
 }
 
-function defaultOutPath(profile: Profile, streamKey: StreamKey, fromMs: number, toMs: number): string {
+function defaultOutPath(streamKey: StreamKey, fromMs: number, toMs: number): string {
   const stamp = `${compactIso(fromMs)}-${compactIso(toMs)}`;
-  return join("downloads", `${profile}-${streamKey}-${stamp}.jsonl`);
+  return join("downloads", `${streamKey}-${stamp}.jsonl`);
 }
 
 function compactIso(milliseconds: number): string {
@@ -299,24 +304,6 @@ function resolveFields(fields: string[] | undefined, dedup: boolean): string[] |
     return fields;
   }
   return [...fields, "_id"];
-}
-
-function writeLine(stream: WriteStream, line: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onError = () => {
-      reject(new Error("Failed to write download file."));
-    };
-    stream.once("error", onError);
-    if (stream.write(`${line}\n`)) {
-      stream.off("error", onError);
-      resolve();
-    } else {
-      stream.once("drain", () => {
-        stream.off("error", onError);
-        resolve();
-      });
-    }
-  });
 }
 
 async function main(): Promise<void> {
@@ -331,7 +318,7 @@ async function main(): Promise<void> {
     throw new Error("The download time range is inverted: the start must be earlier than the end.");
   }
 
-  const outPath = args.out ?? defaultOutPath(args.profile, args.streamKey, fromMs, toMs);
+  const outPath = args.out ?? defaultOutPath(args.streamKey, fromMs, toMs);
   const fields = resolveFields(args.fields, args.dedup);
 
   logger.info("Starting Graylog download.", {

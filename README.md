@@ -137,7 +137,7 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 |---|---|---|
 | `--query` | ⭕ | Graylog/Lucene 查询，缺省 `*`，≤1024 字符 |
 | `--fields` | ⭕ | 逗号分隔的导出字段；缺省导出全字段；开启去重时自动补 `_id` |
-| `--out` | ⭕ | 输出文件路径；缺省 `downloads/<profile>-<stream>-<from>-<to>.jsonl` |
+| `--out` | ⭕ | 输出文件路径；缺省 `downloads/<stream_key>-<from>-<to>.jsonl` |
 | `--chunk-minutes` | ⭕ | 时间分块大小（分钟），缺省 60，避免单次导出过大 |
 | `--no-dedup` | ⭕ | 关闭按 `_id` 去重 |
 
@@ -147,13 +147,14 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 - 先探测一次导出接口确认可用，再分块下载；每个分块独立请求。
 - 按 `_id` 跨分块去重；重复执行是幂等的（同 `--out` 会覆盖写，不会产生重复条目）。
 - 完成时在 **stdout** 输出一行 JSON 摘要 `{"file","total","deduped","windows"}`，供自动化/agent 读取；进度日志走 stderr。
+- 下载先写入同目录的 `.part` 文件，完整写入后才改名为目标文件。进程被强制终止时可能留下 `.part`；确认没有其他下载在运行后，可清理该文件再重试。
 - 下载的是完整原始消息，可能含敏感自定义字段，请按公司规范存放。
 
 首次使用前建议在你的 Graylog 实例上验证导出接口（本仓库测试未覆盖真实实例）：先跑一个很短的 `--from/--to` 范围试一次，确认 `format=json` 返回 JSON Lines。
 
 ## 查询限制
 
-| 环境 | 默认时间窗 | 最大时间窗 | `query=*` 最大时间窗 | 最大结果数 |
+| 环境 | 默认时间窗 | 最大时间窗 | 单独使用 `*`、`*:*` 或 `field:*` 的最大时间窗 | 最大结果数 |
 |---|---:|---:|---:|---:|
 | 非正式 | 90 分钟 | 72 小时 | 12 小时 | 500 |
 | 正式 | 1 小时 | 24 小时 | 2 小时 | 500 |
@@ -166,7 +167,7 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 - 排序固定为 `timestamp:desc`，`decorate=false`，返回字段固定为六项。
 - HTTP 超时为 20 秒；错误结果不会包含 Graylog 原始响应体，避免日志内容泄漏。
 - `message_max_chars` 默认 8192，`0` 表示不截断；`message` 和 `full_message` 分别超过该长度时截断并追加 `…`，其余字段不截断。字段缺失时返回 `null`。
-- `search_stream_absolute` 的窗口（`to - from`）上限与相对查询一致，`from`/`to` 都不可晚于当前时间，且 `from` 必须早于 `to`。
+- `search_stream_absolute` 按毫秒校验窗口（`to - from`），上限与相对查询一致。`from`/`to` 使用带时区的 ISO 8601 时间戳，且 `from` 必须早于 `to`。服务端允许最多 5 秒的未来时钟偏差。
 
 ## 诊断与日志
 

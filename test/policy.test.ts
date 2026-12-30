@@ -127,6 +127,67 @@ test("absolute search restricts query=* to the shorter window", () => {
   );
 });
 
+test("standalone wildcards use the shorter limit in both search modes", () => {
+  const stream_key = "prd_precision";
+  const from = "2026-08-14T00:00:00.000Z";
+  for (const query of [
+    "*", "*:*", "message:*", "app.name : *", " ( * ) ", "(( * : * ))", "( full_message : ( * ) )",
+  ]) {
+    assert.doesNotThrow(() => normalizeSearch("prd", { stream_key, query, range_seconds: 7_200 }));
+    assert.throws(() => normalizeSearch("prd", { stream_key, query, range_seconds: 7_201 }), /7200 seconds/);
+    assert.doesNotThrow(() => normalizeAbsoluteSearch("prd", { stream_key, query, from, to: "2026-08-14T02:00:00.000Z" }));
+    assert.throws(
+      () => normalizeAbsoluteSearch("prd", { stream_key, query, from, to: "2026-08-14T02:00:00.001Z" }),
+      /7200 seconds/,
+    );
+  }
+  for (const query of [
+    'message:"*"', "message:timeout*", "message:* AND level:3", "(level:3) AND (message:*)", "(*:* OR source:web)",
+  ]) {
+    assert.equal(normalizeSearch("prd", { stream_key, query, range_seconds: 7_201 }).query, query);
+    assert.equal(normalizeAbsoluteSearch("prd", { stream_key, query, from, to: "2026-08-14T02:00:01Z" }).query, query);
+  }
+});
+
+test("absolute search enforces the general window limit to the millisecond", () => {
+  const input = { stream_key: "prd_precision", query: "level:3", from: "2026-08-13T00:00:00.000Z" } as const;
+  assert.doesNotThrow(() => normalizeAbsoluteSearch("prd", { ...input, to: "2026-08-14T00:00:00.000Z" }));
+  assert.throws(
+    () => normalizeAbsoluteSearch("prd", { ...input, to: "2026-08-14T00:00:00.001Z" }),
+    /86400 seconds/,
+  );
+});
+
+test("absolute search requires timezone-qualified ISO timestamps and real calendar dates", () => {
+  const input = {
+    stream_key: "tst_precision",
+    from: "2024-02-29T08:00:00.12+08:00",
+    to: "2024-02-28T20:00:01-0400",
+  } as const;
+  const result = normalizeAbsoluteSearch("tst", input);
+  assert.equal(result.from, "2024-02-29T00:00:00.120Z");
+  assert.equal(result.to, "2024-02-29T00:00:01.000Z");
+
+  const acrossMidnight = normalizeAbsoluteSearch("tst", {
+    ...input,
+    from: "2024-03-01T00:00:00+14:00",
+    to: "2024-02-29T15:45:00.001+0545",
+  });
+  assert.equal(acrossMidnight.from, "2024-02-29T10:00:00.000Z");
+  assert.equal(acrossMidnight.to, "2024-02-29T10:00:00.001Z");
+
+  for (const invalid of [
+    "2026-08-14", "2026/08/14 00:00:00Z", "2026-08-14T00:00:00",
+    "2026-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-08-14T00:00:00Z\n",
+    "1900-02-29T00:00:00+08:00", "2024-02-29T24:00:00Z", "2024-02-29T00:00:60Z",
+    "2024-02-29T00:00:00+08:60", "2024-02-29T00:00:00-2400", "2024-02-29T00:00:00+14:01",
+    "2024-02-29T00:00:00-1500", "2024-02-29T00:00:00+8:00", "2024-02-29 00:00:00Z",
+  ]) {
+    assert.throws(() => normalizeAbsoluteSearch("tst", { ...input, from: invalid }), /from must be a valid ISO 8601/);
+    assert.throws(() => normalizeAbsoluteSearch("tst", { ...input, to: invalid }), /to must be a valid ISO 8601/);
+  }
+});
+
 test("absolute search rejects invalid, inverted, and future timestamps", () => {
   assert.throws(
     () =>

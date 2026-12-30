@@ -6,23 +6,29 @@ export type StreamKey =
   | "prd_precision"
   | "prd_workflow";
 
-export type SearchArguments = {
+export const SEARCH_FIELDS = ["timestamp", "source", "level", "app_name", "message", "full_message"] as const;
+export type SearchField = (typeof SEARCH_FIELDS)[number];
+export const SEARCH_SORTS = ["asc", "desc"] as const;
+type SearchSort = (typeof SEARCH_SORTS)[number];
+
+type CommonSearchArguments = {
   stream_key: StreamKey;
   query?: string | undefined;
-  range_seconds?: number | undefined;
   limit?: number | undefined;
   offset?: number | undefined;
   message_max_chars?: number | undefined;
+  fields?: readonly SearchField[] | undefined;
+  sort?: SearchSort | undefined;
+  max_total_chars?: number | undefined;
 };
 
-export type AbsoluteSearchArguments = {
-  stream_key: StreamKey;
+export type SearchArguments = CommonSearchArguments & {
+  range_seconds?: number | undefined;
+};
+
+export type AbsoluteSearchArguments = CommonSearchArguments & {
   from: string;
   to?: string | undefined;
-  query?: string | undefined;
-  limit?: number | undefined;
-  offset?: number | undefined;
-  message_max_chars?: number | undefined;
 };
 
 export type SearchPolicy = {
@@ -55,6 +61,8 @@ export const POLICIES: Record<Profile, SearchPolicy> = {
 
 export const DEFAULT_MESSAGE_MAX_CHARS = 8_192;
 export const MAX_MESSAGE_MAX_CHARS = 100_000;
+export const DEFAULT_MAX_TOTAL_CHARS = 64_000;
+export const MIN_POSITIVE_TOTAL_CHARS = 2; // Even an empty messages array serializes to [].
 
 export const STREAM_METADATA: Record<StreamKey, { title: string; profile: Profile }> = {
   tst_precision: { title: "【非正式】精准教学", profile: "tst" },
@@ -63,23 +71,24 @@ export const STREAM_METADATA: Record<StreamKey, { title: string; profile: Profil
   prd_workflow: { title: "【正式】业务流", profile: "prd" },
 };
 
-export type NormalizedSearch = {
+type CommonSearch = {
   streamKey: StreamKey;
   query: string;
-  rangeSeconds: number;
   limit: number;
   offset: number;
   messageMaxChars: number;
+  fields: SearchField[];
+  sort: SearchSort;
+  maxTotalChars: number;
 };
 
-export type NormalizedAbsoluteSearch = {
-  streamKey: StreamKey;
-  query: string;
+export type NormalizedSearch = CommonSearch & {
+  rangeSeconds: number;
+};
+
+export type NormalizedAbsoluteSearch = CommonSearch & {
   from: string;
   to: string;
-  limit: number;
-  offset: number;
-  messageMaxChars: number;
 };
 
 export function allowedStreamKeys(profile: Profile): StreamKey[] {
@@ -88,7 +97,7 @@ export function allowedStreamKeys(profile: Profile): StreamKey[] {
   );
 }
 
-export function normalizeSearch(profile: Profile, input: SearchArguments): NormalizedSearch {
+function normalizeCommonSearch(profile: Profile, input: CommonSearchArguments): CommonSearch {
   if (!allowedStreamKeys(profile).includes(input.stream_key)) {
     throw new Error(`Stream ${input.stream_key} is not allowed for profile ${profile}.`);
   }
@@ -99,10 +108,6 @@ export function normalizeSearch(profile: Profile, input: SearchArguments): Norma
   }
 
   const policy = POLICIES[profile];
-  const rangeSeconds = input.range_seconds ?? policy.defaultRangeSeconds;
-  assertIntegerInRange("range_seconds", rangeSeconds, 1, policy.maxRangeSeconds);
-  assertWildcardWindow(profile, query, rangeSeconds * 1_000);
-
   const limit = input.limit ?? policy.defaultLimit;
   assertIntegerInRange("limit", limit, 1, policy.maxLimit);
 
@@ -112,19 +117,44 @@ export function normalizeSearch(profile: Profile, input: SearchArguments): Norma
   const messageMaxChars = input.message_max_chars ?? DEFAULT_MESSAGE_MAX_CHARS;
   assertIntegerInRange("message_max_chars", messageMaxChars, 0, MAX_MESSAGE_MAX_CHARS);
 
-  return { streamKey: input.stream_key, query, rangeSeconds, limit, offset, messageMaxChars };
+  const {
+    fields = SEARCH_FIELDS,
+    sort = "desc",
+    max_total_chars: maxTotalChars = DEFAULT_MAX_TOTAL_CHARS,
+  } = input;
+  if (!Array.isArray(fields) || fields.length === 0 || fields.some((field) => !SEARCH_FIELDS.includes(field))) {
+    throw new Error(`fields must be a non-empty array of: ${SEARCH_FIELDS.join(", ")}.`);
+  }
+  if (!SEARCH_SORTS.includes(sort)) {
+    throw new Error("sort must be asc or desc.");
+  }
+  if (!Number.isSafeInteger(maxTotalChars) || (maxTotalChars !== 0 && maxTotalChars < MIN_POSITIVE_TOTAL_CHARS)) {
+    throw new Error(`max_total_chars must be 0 or an integer of at least ${MIN_POSITIVE_TOTAL_CHARS}.`);
+  }
+
+  return {
+    streamKey: input.stream_key,
+    query,
+    limit,
+    offset,
+    messageMaxChars,
+    fields: [...new Set(fields)],
+    sort,
+    maxTotalChars,
+  };
+}
+
+export function normalizeSearch(profile: Profile, input: SearchArguments): NormalizedSearch {
+  const common = normalizeCommonSearch(profile, input);
+  const policy = POLICIES[profile];
+  const rangeSeconds = input.range_seconds ?? policy.defaultRangeSeconds;
+  assertIntegerInRange("range_seconds", rangeSeconds, 1, policy.maxRangeSeconds);
+  assertWildcardWindow(profile, common.query, rangeSeconds * 1_000);
+  return { ...common, rangeSeconds };
 }
 
 export function normalizeAbsoluteSearch(profile: Profile, input: AbsoluteSearchArguments): NormalizedAbsoluteSearch {
-  if (!allowedStreamKeys(profile).includes(input.stream_key)) {
-    throw new Error(`Stream ${input.stream_key} is not allowed for profile ${profile}.`);
-  }
-
-  const query = input.query?.trim() || "*";
-  if (query.length > 1_024) {
-    throw new Error("query must not exceed 1024 characters.");
-  }
-
+  const common = normalizeCommonSearch(profile, input);
   const now = Date.now();
   const futureToleranceMs = 5_000;
   const from = parseTimestamp("from", input.from);
@@ -146,25 +176,12 @@ export function normalizeAbsoluteSearch(profile: Profile, input: AbsoluteSearchA
       `The from/to window must not exceed ${policy.maxRangeSeconds} seconds for profile ${profile}.`,
     );
   }
-  assertWildcardWindow(profile, query, windowMs);
-
-  const limit = input.limit ?? policy.defaultLimit;
-  assertIntegerInRange("limit", limit, 1, policy.maxLimit);
-
-  const offset = input.offset ?? 0;
-  assertIntegerInRange("offset", offset, 0, policy.maxOffset);
-
-  const messageMaxChars = input.message_max_chars ?? DEFAULT_MESSAGE_MAX_CHARS;
-  assertIntegerInRange("message_max_chars", messageMaxChars, 0, MAX_MESSAGE_MAX_CHARS);
+  assertWildcardWindow(profile, common.query, windowMs);
 
   return {
-    streamKey: input.stream_key,
-    query,
+    ...common,
     from: new Date(from).toISOString(),
     to: new Date(to).toISOString(),
-    limit,
-    offset,
-    messageMaxChars,
   };
 }
 

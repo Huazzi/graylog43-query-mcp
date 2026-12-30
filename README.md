@@ -1,9 +1,10 @@
 # Graylog 4.3 只读 MCP
 
-这是一个面向公司自建 Graylog 4.3 的本地 stdio MCP。它只调用已经验证可返回 JSON 的：
+这是一个面向公司自建 Graylog 4.3 的本地 stdio MCP。两个搜索工具分别调用以下只读 JSON 接口。
 
 ```text
 GET /api/search/universal/relative
+GET /api/search/universal/absolute
 ```
 
 它不包含 CSV 导出、`/views/*`、告警管理、配置修改或其他写操作。
@@ -12,8 +13,8 @@ GET /api/search/universal/relative
 
 - `get_system_info`：验证连接并读取 Graylog 报告的版本。
 - `list_allowed_streams`：列出当前进程允许使用的逻辑 Stream。
-- `search_stream`：按相对时间窗（`range_seconds`）查询一个允许的 Stream，仅返回 `timestamp`、`source`、`level`、`app_name`、`message` 和 `full_message`。
-- `search_stream_absolute`：按绝对时间窗（`from`/`to`，ISO 8601）查询一个允许的 Stream，返回字段与 `search_stream` 一致。
+- `search_stream` 按相对时间窗（`range_seconds`）查询一个允许的 Stream。
+- `search_stream_absolute` 按绝对时间窗（`from` 和 `to`）查询一个允许的 Stream。两个工具共用[字段、排序和分页参数](#搜索结果与分页)。
 
 一个 MCP 进程只加载一个环境：
 
@@ -164,10 +165,37 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 - `offset` 最大为 1000。
 - 查询字符串最大为 1024 个字符。
 - Stream ID 由服务端根据 `stream_key` 映射，调用方不能传入或覆盖 Graylog `filter`。
-- 排序固定为 `timestamp:desc`，`decorate=false`，返回字段固定为六项。
+- 查询固定使用 `decorate=false`。
 - HTTP 超时为 20 秒；错误结果不会包含 Graylog 原始响应体，避免日志内容泄漏。
-- `message_max_chars` 默认 8192，`0` 表示不截断；`message` 和 `full_message` 分别超过该长度时截断并追加 `…`，其余字段不截断。字段缺失时返回 `null`。
 - `search_stream_absolute` 按毫秒校验窗口（`to - from`），上限与相对查询一致。`from`/`to` 使用带时区的 ISO 8601 时间戳，且 `from` 必须早于 `to`。服务端允许最多 5 秒的未来时钟偏差。
+
+## 搜索结果与分页
+
+| 两个搜索工具的共同参数 | 默认值 | 作用 |
+|---|---|---|
+| `fields` | 全部六项 | 非空数组，只能选择 `timestamp`、`source`、`level`、`app_name`、`message`、`full_message` |
+| `sort` | `desc` | 按 `timestamp` 排序，`desc` 最新在前，`asc` 最早在前 |
+| `limit` / `offset` | 50 / 0 | 请求的最多条数和已跳过的条数 |
+| `message_max_chars` | 8192 | 分别限制 `message` 和 `full_message` 的长度，设为 `0` 关闭单字段截断 |
+| `max_total_chars` | 64000 | 限制 `JSON.stringify(messages).length`，包括方括号、逗号、转义字符和截断标记。正整数最小为 `2`（空数组 `[]` 占两个字符），设为 `0` 关闭总量限制 |
+
+每条消息省略缺失和 `null` 字段。选中 `level` 且值为 0–7 的整数时，消息会附带 syslog `level_name`。默认保留内容不同的 `full_message`。只有同时返回 `message` 且两者原文相同，才省略 `full_message`。单独选择 `["full_message"]` 可保留该字段。
+
+响应顶层始终保留 `from`、`to` 和 `took_ms`。绝对查询中，若 Graylog 未返回某个时间边界，服务会用请求中规范化后的对应时间补全。无法确定的元数据为 `null`。
+
+总量超限时，服务按顺序返回能放下的前几条。若首条就超限，会尝试缩短其 `message`、`full_message`、`source` 或 `app_name`。两种限制截断的字段都会追加 `…`，并在该条消息的 `truncated_fields` 中各列一次。仅当总量限制导致少返回记录或缩短首条时，响应才包含 `"budget_truncated": true`。若连缩短后的首条也放不下，`returned` 为 0，请增大预算或减少字段后重试。
+
+### 续查同一个时间窗
+
+Graylog 4.3.0 至 4.3.11 的旧版相对和绝对搜索接口会忽略 `offset`，导致翻页时重复返回开头的记录。上游在 4.3.12 修复了这个问题，详见 [Graylog 问题 #14571](https://github.com/Graylog2/graylog2-server/issues/14571) 和[修复补丁 #14575](https://github.com/Graylog2/graylog2-server/pull/14575/files)。
+
+两个工具在所有版本上都从 `offset=0` 请求前 `offset + limit` 条记录，在本地跳过前 `offset` 条，最多取 `limit` 条，再筛选字段并应用字符预算。`total_results` 保留 Graylog 报告的匹配总数。偏移越大，每页重复传输和解析的记录越多。取最大值 `offset=1000`、`limit=500` 时，单次最多向 Graylog 请求 1500 条。`max_total_chars` 只限制返回给调用方的消息数组。
+
+1. **固定时间窗。** 若首查使用 `search_stream`，用响应中的 `from` 和 `to` 改调 `search_stream_absolute`。翻页时显式传入这两个时间，保持 Stream、查询条件和排序不变。重复使用相对时间或省略 `to` 会让时间窗移动。
+2. **按实际条数翻页。** 仅当 `offset + returned < total_results` 时，`has_more` 为 `true`。还有结果、已返回至少一条且新偏移量不超过 1000 时，用 `next_offset` 作为下一页的 `offset`。例如请求 50 条，预算只容纳 7 条，首批从 0 开始时下一页从 7 开始。
+3. **超过偏移上限后缩小窗口。** 将 `offset` 重置为 0。降序时用 `next_window_to` 替换 `to`，升序时用 `next_window_from` 替换 `from`，另一端保持不变。提示取自最后一条已返回消息的原始时间戳，即使 `fields` 未选择 `timestamp` 也能获得。若原始时间戳缺失，则无时间提示。
+
+**时间边界的限制**　相同时间戳的多条消息没有唯一的次序。沿用边界时间可能重复，直接加减 1 毫秒可能漏掉同一时刻的其他消息。若窗口不再缩小，请细化查询条件。需要完整批量日志时，可用[日志下载 CLI](#日志下载-cli) 按 `_id` 去重。
 
 ## 诊断与日志
 
@@ -183,9 +211,8 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 
 ## 已知限制
 
-- `offset` 被 Graylog 服务端封顶为 1000；需要超过 1000 条结果时，请收窄查询条件或缩小时间窗。
 - Graylog 4.3 已移除旧版聚合接口（`/search/universal/relative/terms`、`stats`、`histogram`，自 4.0 起），本项目因此不提供按字段统计、直方图等聚合工具；相关能力需要 Graylog Views API，不在本项目范围内。
-- 消息和异常栈默认按 `message_max_chars` 截断以控制上下文占用；需要完整日志时传入 `message_max_chars=0`。
+- 需要关闭两种截断时，同时传入 `message_max_chars=0` 和 `max_total_chars=0`。建议配合较小的 `limit` 控制响应大小。
 
 ## 网络安全
 

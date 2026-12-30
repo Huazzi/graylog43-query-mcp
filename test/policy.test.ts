@@ -3,8 +3,15 @@ import test from "node:test";
 
 import { normalizeAbsoluteSearch, normalizeSearch } from "../src/policy.js";
 
+const defaultOutput = {
+  fields: ["timestamp", "source", "level", "app_name", "message", "full_message"],
+  sort: "desc",
+  maxTotalChars: 64_000,
+};
+
 test("applies the confirmed defaults for each profile", () => {
   assert.deepEqual(normalizeSearch("tst", { stream_key: "tst_precision" }), {
+    ...defaultOutput,
     streamKey: "tst_precision",
     query: "*",
     rangeSeconds: 5_400,
@@ -13,6 +20,7 @@ test("applies the confirmed defaults for each profile", () => {
     messageMaxChars: 8_192,
   });
   assert.deepEqual(normalizeSearch("prd", { stream_key: "prd_workflow" }), {
+    ...defaultOutput,
     streamKey: "prd_workflow",
     query: "*",
     rangeSeconds: 3_600,
@@ -20,6 +28,30 @@ test("applies the confirmed defaults for each profile", () => {
     offset: 0,
     messageMaxChars: 8_192,
   });
+});
+
+test("both search modes validate projection, sort and budget before making a request", () => {
+  const stream_key = "tst_workflow";
+  const from = "2026-08-14T00:00:00Z";
+  const to = "2026-08-14T01:00:00Z";
+  const modes = [
+    (input: Record<string, unknown>) => normalizeSearch("tst", { stream_key, ...input }),
+    (input: Record<string, unknown>) => normalizeAbsoluteSearch("tst", { stream_key, from, to, ...input }),
+  ];
+  for (const normalize of modes) {
+    for (const fields of [[], ["_id"], ["message", "level_name"], ["source,streams"], "source"]) {
+      assert.throws(() => normalize({ fields }), /fields/);
+    }
+    assert.throws(() => normalize({ sort: "timestamp:desc" }), /sort/);
+    for (const max_total_chars of [-1, 0.5, 1, Infinity]) {
+      assert.throws(() => normalize({ max_total_chars }), /max_total_chars/);
+    }
+    assert.equal(normalize({ max_total_chars: 2 }).maxTotalChars, 2);
+    const result = normalize({ fields: ["source", "source", "message"], sort: "asc", max_total_chars: 0 });
+    assert.deepEqual(result.fields, ["source", "message"]);
+    assert.equal(result.sort, "asc");
+    assert.equal(result.maxTotalChars, 0);
+  }
 });
 
 test("rejects streams from the other profile", () => {
@@ -71,6 +103,7 @@ test("absolute search normalizes from/to and applies defaults", () => {
       to: "2026-08-14T01:00:00.000Z",
     }),
     {
+      ...defaultOutput,
       streamKey: "tst_precision",
       query: "*",
       from: "2026-08-14T00:00:00.000Z",

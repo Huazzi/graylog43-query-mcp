@@ -13,7 +13,16 @@ test("stdio exposes only four read-only tools and keeps system info errors priva
       new Response("private upstream body"),
       Response.json({ version: "4.3.0", extra: "private upstream body" }),
     ];
-    globalThis.fetch = async () => responses.shift();
+    globalThis.fetch = async (url) => {
+      if (url.pathname === "/api/system") return responses.shift();
+      return Response.json({
+        messages: [
+          { message: { message: url.searchParams.get("sort"), source: "hidden" } },
+          { message: { message: "second row" } },
+        ],
+        total_results: 2,
+      });
+    };
   `;
   const child = spawn(process.execPath, [
     "--import", `data:text/javascript,${encodeURIComponent(mockFetch)}`,
@@ -45,13 +54,38 @@ test("stdio exposes only four read-only tools and keeps system info errors priva
   rpc.notify("notifications/initialized", {});
 
   const listed = await rpc.request("tools/list", {}) as {
-    tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>;
+    tools: Array<{
+      name: string;
+      annotations?: { readOnlyHint?: boolean };
+      inputSchema: { properties: Record<string, unknown> };
+    }>;
   };
   assert.deepEqual(
     listed.tools.map(({ name }) => name).sort(),
     ["get_system_info", "list_allowed_streams", "search_stream", "search_stream_absolute"],
   );
   assert.ok(listed.tools.every(({ annotations }) => annotations?.readOnlyHint === true));
+
+  for (const { name, inputSchema } of listed.tools.filter(({ name }) => name.startsWith("search_stream"))) {
+    for (const key of ["fields", "sort", "max_total_chars"]) assert.ok(inputSchema.properties[key]);
+    const budget = inputSchema.properties.max_total_chars as { anyOf: Array<{ const?: number; minimum?: number }> };
+    assert.ok(budget.anyOf.some((option) => option.const === 0));
+    assert.ok(budget.anyOf.some((option) => option.minimum === 2));
+    const search = await rpc.request("tools/call", {
+      name,
+      arguments: {
+        stream_key: "tst_precision",
+        ...(name === "search_stream_absolute" ? { from: "2026-08-14T00:00:00Z", to: "2026-08-14T01:00:00Z" } : {}),
+        fields: ["message"],
+        sort: "asc",
+        max_total_chars: 32,
+      },
+    }) as { content: Array<{ text: string }> };
+    const page = JSON.parse(search.content[0]!.text);
+    assert.deepEqual(page.messages, [{ message: "timestamp:asc" }]);
+    assert.equal(page.next_offset, 1);
+    assert.equal(page.budget_truncated, true);
+  }
 
   const called = await rpc.request("tools/call", {
     name: "list_allowed_streams",

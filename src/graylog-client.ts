@@ -1,43 +1,9 @@
 import type { ServerConfig } from "./config.js";
 import { createLogger, type Logger } from "./logger.js";
-import type { NormalizedAbsoluteSearch, NormalizedSearch, StreamKey } from "./policy.js";
+import { POLICIES, type NormalizedAbsoluteSearch, type NormalizedSearch, type StreamKey } from "./policy.js";
+import { mapSearchResponse, type GraylogSearchResponse, type SearchResult } from "./search-results.js";
 
-const SEARCH_FIELDS = ["timestamp", "source", "level", "app_name", "message", "full_message"] as const;
-
-type GraylogMessage = {
-  timestamp?: unknown;
-  source?: unknown;
-  level?: unknown;
-  app_name?: unknown;
-  message?: unknown;
-  full_message?: unknown;
-};
-
-type GraylogSearchResponse = {
-  messages?: Array<{ message?: GraylogMessage }>;
-  total_results?: unknown;
-  from?: unknown;
-  to?: unknown;
-  time?: unknown;
-};
-
-export type SearchResult = {
-  stream_key: string;
-  query: string;
-  total_results: number;
-  returned: number;
-  from: string | null;
-  to: string | null;
-  took_ms: number | null;
-  messages: Array<{
-    timestamp: string | null;
-    source: string | null;
-    level: number | null;
-    app_name: string | null;
-    message: string | null;
-    full_message: string | null;
-  }>;
-};
+export type { SearchResult } from "./search-results.js";
 
 type FetchFunction = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -67,40 +33,37 @@ export class GraylogClient {
   }
 
   public async search(search: NormalizedSearch): Promise<SearchResult> {
-    const streamId = this.requireStreamId(search.streamKey);
-
-    const url = this.apiUrl("api/search/universal/relative");
-    url.search = new URLSearchParams({
-      query: search.query,
-      range: String(search.rangeSeconds),
-      limit: String(search.limit),
-      offset: String(search.offset),
-      sort: "timestamp:desc",
-      decorate: "false",
-      filter: `streams:${streamId}`,
-      fields: SEARCH_FIELDS.join(","),
-    }).toString();
-
-    return this.mapSearchResponse(url, search);
+    return this.runSearch(search);
   }
 
   public async searchAbsolute(search: NormalizedAbsoluteSearch): Promise<SearchResult> {
-    const streamId = this.requireStreamId(search.streamKey);
+    return this.runSearch(search);
+  }
 
-    const url = this.apiUrl("api/search/universal/absolute");
+  private async runSearch(search: NormalizedSearch | NormalizedAbsoluteSearch): Promise<SearchResult> {
+    const streamId = this.requireStreamId(search.streamKey);
+    const absolute = "from" in search;
+    const url = this.apiUrl(absolute ? "api/search/universal/absolute" : "api/search/universal/relative");
+    // Window continuation needs the raw timestamp even when it is not projected.
+    const fields = new Set(search.fields);
+    fields.add("timestamp");
+    // Graylog 4.3 before 4.3.12 ignored offset in legacy searches (graylog2-server#14571).
+    // Fetch the bounded prefix on every version, then page the raw rows locally.
+    const pageEnd = search.offset + search.limit;
     url.search = new URLSearchParams({
       query: search.query,
-      from: search.from,
-      to: search.to,
-      limit: String(search.limit),
-      offset: String(search.offset),
-      sort: "timestamp:desc",
+      ...(absolute ? { from: search.from, to: search.to } : { range: String(search.rangeSeconds) }),
+      limit: String(pageEnd),
+      offset: "0",
+      sort: `timestamp:${search.sort}`,
       decorate: "false",
       filter: `streams:${streamId}`,
-      fields: SEARCH_FIELDS.join(","),
+      fields: [...fields].join(","),
     }).toString();
 
-    return this.mapSearchResponse(url, search);
+    const response = await this.requestJson<GraylogSearchResponse>(url);
+    const messages = (response.messages ?? []).slice(search.offset, pageEnd);
+    return mapSearchResponse({ ...response, messages }, search, POLICIES[this.config.profile].maxOffset);
   }
 
   public async exportMessages(query: ExportQuery): Promise<ReadableStream<Uint8Array>> {
@@ -142,32 +105,6 @@ export class GraylogClient {
       throw new Error(`No stream ID is configured for ${streamKey}.`);
     }
     return streamId;
-  }
-
-  private async mapSearchResponse(
-    url: URL,
-    search: NormalizedSearch | NormalizedAbsoluteSearch,
-  ): Promise<SearchResult> {
-    const response = await this.requestJson<GraylogSearchResponse>(url);
-    const messages = (response.messages ?? []).map(({ message = {} }) => ({
-      timestamp: readString(message.timestamp),
-      source: readString(message.source),
-      level: readNumber(message.level),
-      app_name: readString(message.app_name),
-      message: truncateMessage(readString(message.message), search.messageMaxChars),
-      full_message: truncateMessage(readString(message.full_message), search.messageMaxChars),
-    }));
-
-    return {
-      stream_key: search.streamKey,
-      query: search.query,
-      total_results: readNumber(response.total_results) ?? 0,
-      returned: messages.length,
-      from: readString(response.from),
-      to: readString(response.to),
-      took_ms: readNumber(response.time),
-      messages,
-    };
   }
 
   private async getJson<T>(path: string): Promise<T> {
@@ -225,15 +162,4 @@ export class GraylogClient {
 
 function readString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
-}
-
-function truncateMessage(value: string | null, maxChars: number): string | null {
-  if (value === null || maxChars === 0) {
-    return value;
-  }
-  return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…`;
-}
-
-function readNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }

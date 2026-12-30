@@ -7,12 +7,13 @@ import type { ServerConfig } from "./config.js";
 import { loadConfig } from "./config.js";
 import { GraylogClient } from "./graylog-client.js";
 import { createLogger } from "./logger.js";
+import { toolResult } from "./tool-result.js";
 import {
   allowedStreamKeys,
-  DEFAULT_MAX_TOTAL_CHARS,
+  DEFAULT_MAX_RESPONSE_BYTES,
   DEFAULT_MESSAGE_MAX_CHARS,
   MAX_MESSAGE_MAX_CHARS,
-  MIN_POSITIVE_TOTAL_CHARS,
+  MIN_POSITIVE_RESPONSE_BYTES,
   normalizeAbsoluteSearch,
   normalizeSearch,
   SEARCH_FIELDS,
@@ -29,6 +30,7 @@ if (!firstAllowedKey) {
   throw new Error(`No streams are configured for profile ${config.profile}.`);
 }
 const streamKeySchema = z.enum([firstAllowedKey, ...allowedKeys.slice(1)]);
+const responseBudgetSchema = z.union([z.literal(0), z.number().int().min(MIN_POSITIVE_RESPONSE_BYTES)]).optional();
 const commonSearchSchema = {
   stream_key: streamKeySchema.describe("list_allowed_streams 返回的逻辑 Stream key。"),
   query: z.string().max(1_024).optional().describe("Graylog/Lucene 查询语句。默认为 *。"),
@@ -38,8 +40,10 @@ const commonSearchSchema = {
   sort: z.enum(SEARCH_SORTS).optional().describe("按 timestamp 排序，默认 desc（最新在前）。"),
   message_max_chars: z.number().int().min(0).max(MAX_MESSAGE_MAX_CHARS).optional()
     .describe(`message 和 full_message 各自的字符上限，默认 ${DEFAULT_MESSAGE_MAX_CHARS}。0 关闭单字段截断。`),
-  max_total_chars: z.union([z.literal(0), z.number().int().min(MIN_POSITIVE_TOTAL_CHARS)]).optional()
-    .describe(`messages 数组序列化后的字符上限，默认 ${DEFAULT_MAX_TOTAL_CHARS}。正整数最小为 ${MIN_POSITIVE_TOTAL_CHARS}，0 关闭总量限制。`),
+  max_response_bytes: responseBudgetSchema.describe(
+    `整页工具结果的 UTF-8 字节上限，包含元数据及外层 JSON 转义，默认 ${DEFAULT_MAX_RESPONSE_BYTES}。0 关闭整页预算，正整数最小为 ${MIN_POSITIVE_RESPONSE_BYTES}。`,
+  ),
+  max_total_chars: responseBudgetSchema.describe("max_response_bytes 的兼容别名，同样按字节计量。同时传入时优先使用 max_response_bytes。"),
 };
 
 logger.info("MCP server started", {
@@ -119,7 +123,7 @@ function createServer(): McpServer {
     {
       title: "按绝对时间窗口搜索允许的 Graylog Stream",
       description:
-        "按绝对时间窗口搜索一个允许的 Stream。has_more 为 true 时，优先用 next_offset 续查。超过偏移上限时按 next_window_to 或 next_window_from 缩小窗口。",
+        "按绝对时间窗口 [from, to) 搜索一个允许的 Stream。优先用 next_offset 续查，达到偏移上限时可按 next_window_to 或 next_window_from 缩小窗口并重置 offset。",
       inputSchema: z.object({
         ...commonSearchSchema,
         from: z.string().describe("带时区的 ISO 8601 开始时间戳，例如 2026-08-14T10:00:00.000Z。"),
@@ -138,10 +142,6 @@ function createServer(): McpServer {
   );
 
   return server;
-}
-
-function toolResult(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
 
 function toolError(error: unknown) {

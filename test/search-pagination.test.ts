@@ -98,17 +98,21 @@ test("long-log search stays under 200 KB and resumes at the first omitted record
       next_offset: number;
       messages: Array<{ timestamp: string; message?: string; full_message?: string }>;
     };
-    return { page, wireBytes, textBytes: Buffer.byteLength(body, "utf8") };
+    return {
+      page, wireBytes, textBytes: Buffer.byteLength(body, "utf8"),
+      resultBytes: Buffer.byteLength(JSON.stringify(result), "utf8"),
+    };
   }
 
   const defaultResult = await search("search_stream", args);
   const projectedResult = await search("search_stream", { ...args, fields: ["timestamp", "message"] });
   for (const [label, result] of [["default", defaultResult], ["fields", projectedResult]] as const) {
     context.diagnostic(`${label}: ${result.page.returned}/${logs.length} records; ` +
-      `${result.textBytes} text bytes; ${result.wireBytes} JSON-RPC bytes`);
+      `${result.textBytes} text bytes; ${result.resultBytes} ToolResult bytes; ${result.wireBytes} JSON-RPC bytes`);
   }
 
-  for (const { page, wireBytes } of [defaultResult, projectedResult]) {
+  for (const { page, wireBytes, resultBytes } of [defaultResult, projectedResult]) {
+    assert.ok(resultBytes <= 180_000, `ToolResult is ${resultBytes} bytes`);
     assert.ok(wireBytes < 200_000, `JSON-RPC response is ${wireBytes} bytes`);
     assert.equal(page.total_results, logs.length);
     assert.ok(page.returned > 0 && page.returned < logs.length);
@@ -137,6 +141,9 @@ test("long-log search stays under 200 KB and resumes at the first omitted record
   assert.equal(resumed?.searchParams.get("query"), args.query);
   assert.equal(resumed?.searchParams.get("sort"), requests[0]?.searchParams.get("sort"));
   assert.equal(resumed?.searchParams.get("filter"), requests[0]?.searchParams.get("filter"));
+  assert.equal(resumed?.searchParams.get("offset"), "0");
+  assert.equal(resumed?.searchParams.get("limit"), String(first.returned + args.limit));
+  assert.ok(next.resultBytes <= 180_000, `ToolResult continuation is ${next.resultBytes} bytes`);
   assert.ok(next.wireBytes < 200_000, `JSON-RPC continuation is ${next.wireBytes} bytes`);
   assert.ok(next.page.returned > 0);
   assert.deepEqual(next.page.messages.map((log) => log.timestamp),

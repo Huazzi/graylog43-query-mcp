@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ test("stdio exposes only four read-only tools and keeps system info errors priva
       return Response.json({
         messages: [
           { message: { message: url.searchParams.get("sort"), source: "hidden" } },
-          { message: { message: "second row" } },
+          { message: { message: "second row".repeat(100) } },
         ],
         total_results: 2,
       });
@@ -67,10 +67,12 @@ test("stdio exposes only four read-only tools and keeps system info errors priva
   assert.ok(listed.tools.every(({ annotations }) => annotations?.readOnlyHint === true));
 
   for (const { name, inputSchema } of listed.tools.filter(({ name }) => name.startsWith("search_stream"))) {
-    for (const key of ["fields", "sort", "max_total_chars"]) assert.ok(inputSchema.properties[key]);
-    const budget = inputSchema.properties.max_total_chars as { anyOf: Array<{ const?: number; minimum?: number }> };
-    assert.ok(budget.anyOf.some((option) => option.const === 0));
-    assert.ok(budget.anyOf.some((option) => option.minimum === 2));
+    for (const key of ["fields", "sort"]) assert.ok(inputSchema.properties[key]);
+    for (const key of ["max_response_bytes", "max_total_chars"]) {
+      const budget = inputSchema.properties[key] as { anyOf: Array<{ const?: number; minimum?: number }> };
+      assert.ok(budget.anyOf.some((option) => option.const === 0));
+      assert.ok(budget.anyOf.some((option) => option.minimum === 2));
+    }
     const search = await rpc.request("tools/call", {
       name,
       arguments: {
@@ -78,10 +80,11 @@ test("stdio exposes only four read-only tools and keeps system info errors priva
         ...(name === "search_stream_absolute" ? { from: "2026-08-14T00:00:00Z", to: "2026-08-14T01:00:00Z" } : {}),
         fields: ["message"],
         sort: "asc",
-        max_total_chars: 32,
+        ...(name === "search_stream" ? { max_total_chars: 512 } : { max_response_bytes: 512, max_total_chars: 0 }),
       },
     }) as { content: Array<{ text: string }> };
     const page = JSON.parse(search.content[0]!.text);
+    assert.ok(Buffer.byteLength(JSON.stringify(search), "utf8") <= 512);
     assert.deepEqual(page.messages, [{ message: "timestamp:asc" }]);
     assert.equal(page.next_offset, 1);
     assert.equal(page.budget_truncated, true);
@@ -107,7 +110,7 @@ test("stdio exposes only four read-only tools and keeps system info errors priva
   assert.doesNotMatch(stderr, /private upstream body/);
 });
 
-function createRpcClient(child: ReturnType<typeof spawn>) {
+function createRpcClient(child: ChildProcessWithoutNullStreams) {
   let nextId = 1;
   let buffer = "";
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();

@@ -6,7 +6,7 @@ import { normalizeAbsoluteSearch, normalizeSearch } from "../src/policy.js";
 const defaultOutput = {
   fields: ["timestamp", "source", "level", "app_name", "message", "full_message"],
   sort: "desc",
-  maxTotalChars: 64_000,
+  maxResponseBytes: 180_000,
 };
 
 test("applies the confirmed defaults for each profile", () => {
@@ -43,14 +43,19 @@ test("both search modes validate projection, sort and budget before making a req
       assert.throws(() => normalize({ fields }), /fields/);
     }
     assert.throws(() => normalize({ sort: "timestamp:desc" }), /sort/);
-    for (const max_total_chars of [-1, 0.5, 1, Infinity]) {
-      assert.throws(() => normalize({ max_total_chars }), /max_total_chars/);
+    for (const option of ["max_response_bytes", "max_total_chars"]) {
+      for (const value of [-1, 0.5, 1, Infinity]) {
+        assert.throws(() => normalize({ [option]: value }), new RegExp(option));
+      }
+      assert.equal(normalize({ [option]: 2 }).maxResponseBytes, 2);
+      assert.equal(normalize({ [option]: 8192 }).maxResponseBytes, 8192);
     }
-    assert.equal(normalize({ max_total_chars: 2 }).maxTotalChars, 2);
+    assert.equal(normalize({ max_response_bytes: 0, max_total_chars: 8192 }).maxResponseBytes, 0);
+    assert.equal(normalize({ max_response_bytes: 4096, max_total_chars: 0 }).maxResponseBytes, 4096);
     const result = normalize({ fields: ["source", "source", "message"], sort: "asc", max_total_chars: 0 });
     assert.deepEqual(result.fields, ["source", "message"]);
     assert.equal(result.sort, "asc");
-    assert.equal(result.maxTotalChars, 0);
+    assert.equal(result.maxResponseBytes, 0);
   }
 });
 

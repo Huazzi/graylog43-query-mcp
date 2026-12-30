@@ -19,6 +19,7 @@ type CommonSearchArguments = {
   message_max_chars?: number | undefined;
   fields?: readonly SearchField[] | undefined;
   sort?: SearchSort | undefined;
+  max_response_bytes?: number | undefined;
   max_total_chars?: number | undefined;
 };
 
@@ -61,8 +62,8 @@ export const POLICIES: Record<Profile, SearchPolicy> = {
 
 export const DEFAULT_MESSAGE_MAX_CHARS = 8_192;
 export const MAX_MESSAGE_MAX_CHARS = 100_000;
-export const DEFAULT_MAX_TOTAL_CHARS = 64_000;
-export const MIN_POSITIVE_TOTAL_CHARS = 2; // Even an empty messages array serializes to [].
+export const DEFAULT_MAX_RESPONSE_BYTES = 180_000;
+export const MIN_POSITIVE_RESPONSE_BYTES = 2;
 
 export const STREAM_METADATA: Record<StreamKey, { title: string; profile: Profile }> = {
   tst_precision: { title: "【非正式】精准教学", profile: "tst" },
@@ -79,7 +80,7 @@ type CommonSearch = {
   messageMaxChars: number;
   fields: SearchField[];
   sort: SearchSort;
-  maxTotalChars: number;
+  maxResponseBytes: number;
 };
 
 export type NormalizedSearch = CommonSearch & {
@@ -117,19 +118,18 @@ function normalizeCommonSearch(profile: Profile, input: CommonSearchArguments): 
   const messageMaxChars = input.message_max_chars ?? DEFAULT_MESSAGE_MAX_CHARS;
   assertIntegerInRange("message_max_chars", messageMaxChars, 0, MAX_MESSAGE_MAX_CHARS);
 
-  const {
-    fields = SEARCH_FIELDS,
-    sort = "desc",
-    max_total_chars: maxTotalChars = DEFAULT_MAX_TOTAL_CHARS,
-  } = input;
+  const { fields = SEARCH_FIELDS, sort = "desc" } = input;
   if (!Array.isArray(fields) || fields.length === 0 || fields.some((field) => !SEARCH_FIELDS.includes(field))) {
     throw new Error(`fields must be a non-empty array of: ${SEARCH_FIELDS.join(", ")}.`);
   }
   if (!SEARCH_SORTS.includes(sort)) {
     throw new Error("sort must be asc or desc.");
   }
-  if (!Number.isSafeInteger(maxTotalChars) || (maxTotalChars !== 0 && maxTotalChars < MIN_POSITIVE_TOTAL_CHARS)) {
-    throw new Error(`max_total_chars must be 0 or an integer of at least ${MIN_POSITIVE_TOTAL_CHARS}.`);
+  for (const name of ["max_response_bytes", "max_total_chars"] as const) {
+    const value = input[name];
+    if (value !== undefined && value !== 0 && (!Number.isSafeInteger(value) || value < MIN_POSITIVE_RESPONSE_BYTES)) {
+      throw new Error(`${name} must be 0 or an integer of at least ${MIN_POSITIVE_RESPONSE_BYTES}.`);
+    }
   }
 
   return {
@@ -140,7 +140,7 @@ function normalizeCommonSearch(profile: Profile, input: CommonSearchArguments): 
     messageMaxChars,
     fields: [...new Set(fields)],
     sort,
-    maxTotalChars,
+    maxResponseBytes: input.max_response_bytes ?? input.max_total_chars ?? DEFAULT_MAX_RESPONSE_BYTES,
   };
 }
 

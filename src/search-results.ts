@@ -1,4 +1,13 @@
-import { SEARCH_FIELDS, type NormalizedAbsoluteSearch, type NormalizedSearch, type SearchField } from "./policy.js";
+import {
+  normalizeAbsoluteSearch,
+  parseTimestamp,
+  SEARCH_FIELDS,
+  STREAM_METADATA,
+  type NormalizedAbsoluteSearch,
+  type NormalizedSearch,
+  type SearchField,
+} from "./policy.js";
+import { toolResultBytes } from "./tool-result.js";
 
 const LEVEL_NAMES = ["emergency", "alert", "critical", "error", "warning", "notice", "informational", "debug"];
 const TRUNCATABLE_FIELDS = ["message", "full_message", "source", "app_name"] as const;
@@ -43,55 +52,103 @@ export type SearchResult = {
 
 export function mapSearchResponse(response: GraylogSearchResponse, search: Search, maxOffset: number): SearchResult {
   const rows = response.messages ?? [];
-  const messages: SearchMessage[] = [];
-  let budgetTruncated = false;
-  let chars = 2; // Array brackets. Count each serialized row once, including JSON escapes.
-  for (const { message } of rows) {
-    const row = projectMessage(message ?? {}, search);
-    if (search.maxTotalChars > 0) {
-      chars += JSON.stringify(row).length + (messages.length ? 1 : 0);
-      if (chars > search.maxTotalChars) {
-        budgetTruncated = true;
-        if (messages.length === 0) {
-          const first = fitFirstMessage(row, search.maxTotalChars);
-          if (first) messages.push(first);
-        }
-        break;
-      }
-    }
-    messages.push(row);
-  }
-
-  const total = typeof response.total_results === "number" && Number.isFinite(response.total_results)
-    ? response.total_results
-    : 0;
-  const next = search.offset + messages.length;
   const absolute = "from" in search ? search : undefined;
-  const result: SearchResult = {
+  const metadata = {
     stream_key: search.streamKey,
     query: search.query,
-    total_results: total,
-    returned: messages.length,
-    from: typeof response.from === "string" ? response.from : absolute?.from ?? null,
-    to: typeof response.to === "string" ? response.to : absolute?.to ?? null,
+    total_results: typeof response.total_results === "number" && Number.isFinite(response.total_results)
+      ? response.total_results
+      : 0,
+    from: graylogTime(response.from) ?? absolute?.from ?? null,
+    to: graylogTime(response.to) ?? absolute?.to ?? null,
     took_ms: typeof response.time === "number" && Number.isFinite(response.time) ? response.time : null,
-    messages,
-    has_more: next < total,
   };
-  if (budgetTruncated) result.budget_truncated = true;
 
-  if (result.has_more && messages.length > 0) {
-    if (next <= maxOffset) {
-      result.next_offset = next;
-    } else {
-      // The last fetched row may have been cut off, and timestamp may be hidden by projection.
-      const timestamp = rows[messages.length - 1]?.message?.timestamp;
-      if (typeof timestamp === "string" && timestamp) {
-        result[search.sort === "desc" ? "next_window_to" : "next_window_from"] = timestamp;
-      }
+  function pageFor(returned: number, truncated = returned < rows.length): SearchResult {
+    const next = search.offset + returned;
+    const page: SearchResult = { ...metadata, returned, messages: [], has_more: next < metadata.total_results };
+    if (truncated) page.budget_truncated = true;
+    if (page.has_more && returned > 0) {
+      if (next <= maxOffset) page.next_offset = next;
+      if (next >= maxOffset) addWindowHint(page, search, rows[returned - 1]?.message?.timestamp);
+    }
+    return page;
+  }
+
+  const budget = search.maxResponseBytes;
+  const messages: SearchMessage[] = [];
+  const prefixBytes = [0];
+  for (const { message } of rows) {
+    const row = projectMessage(message ?? {}, search);
+    messages.push(row);
+    if (budget === 0) continue;
+    const bytes = prefixBytes.at(-1)! + escapedBytes(row) + (messages.length > 1 ? 1 : 0);
+    prefixBytes.push(bytes);
+    if (bytes > budget) break;
+  }
+
+  // Metadata can shrink on the last page. Check the longest prefixes first, counting
+  // the row bytes inside the empty [] already serialized by toolResultBytes.
+  for (let count = messages.length; count > 0; count--) {
+    const page = pageFor(count);
+    if (budget === 0 || prefixBytes[count]! + toolResultBytes(page) <= budget) {
+      page.messages = messages.slice(0, count);
+      return page;
     }
   }
-  return result;
+
+  if (messages[0]) {
+    const page = pageFor(1, true);
+    const first = fitFirstMessage(messages[0], budget - toolResultBytes(page));
+    if (first) {
+      page.messages.push(first);
+      return page;
+    }
+  }
+  const empty = pageFor(0);
+  if (budget > 0 && toolResultBytes(empty) > budget) {
+    throw new Error("max_response_bytes is too small for the search metadata. Increase it or use 0.");
+  }
+  return empty;
+}
+
+// One JSON value embedded in a JSON string, excluding the two surrounding quotes.
+function escapedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(value)), "utf8") - 2;
+}
+
+function graylogTime(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  // Only upstream Graylog timestamps may omit the zone. Absolute tool inputs stay strict.
+  const iso = value.replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/, "$1T$2Z");
+  try {
+    return new Date(parseTimestamp("timestamp", iso)).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+function addWindowHint(page: SearchResult, search: Search, rawTimestamp: unknown): void {
+  const timestamp = graylogTime(rawTimestamp);
+  if (!timestamp || !page.from || !page.to) return;
+  // Graylog uses [from, to). Keep ties at the last returned millisecond in either direction.
+  const descending = search.sort === "desc";
+  const boundary = Date.parse(timestamp) + (descending ? 1 : 0);
+  if (boundary <= Date.parse(page.from) || boundary >= Date.parse(page.to)) return;
+  const iso = new Date(boundary).toISOString();
+  try {
+    // Upstream bounds (especially on relative searches) must also pass the absolute tool's policy.
+    const window = normalizeAbsoluteSearch(STREAM_METADATA[search.streamKey].profile, {
+      stream_key: search.streamKey,
+      query: search.query,
+      from: descending ? page.from : iso,
+      to: descending ? iso : page.to,
+    });
+    if (descending) page.next_window_to = window.to;
+    else page.next_window_from = window.from;
+  } catch {
+    // Still return the page if the server's times would produce an unusable hint.
+  }
 }
 
 function projectMessage(raw: RawMessage, search: Search): SearchMessage {
@@ -137,8 +194,8 @@ function fitFirstMessage(row: SearchMessage, budget: number): SearchMessage | un
     if (!value) return [];
     // Only shorten when the savings cover the new marker (quoted name and comma).
     // Otherwise a shorter prefix could make the serialized row larger.
-    const markerCost = row.truncated_fields?.includes(field) ? 0 : JSON.stringify(field).length + 1;
-    return [{ field, value, breakEven: JSON.stringify(value).length - markerCost }];
+    const markerCost = row.truncated_fields?.includes(field) ? 0 : escapedBytes(field) + 1;
+    return [{ field, value, breakEven: escapedBytes(value) - markerCost }];
   });
 
   // Find a common prefix length for the text fields. Escaped JSON can cost more than the input text.
@@ -152,12 +209,12 @@ function fitFirstMessage(row: SearchMessage, budget: number): SearchMessage | un
     for (const { field, value, breakEven } of fields) {
       if (value.length <= length) continue;
       const shortened = shorten(value, length);
-      if (JSON.stringify(shortened).length >= breakEven) continue;
+      if (escapedBytes(shortened) >= breakEven) continue;
       candidate[field] = shortened;
       markers.add(field);
     }
     if (markers.size > 0) candidate.truncated_fields = [...markers];
-    if (JSON.stringify([candidate]).length <= budget) {
+    if (escapedBytes(candidate) <= budget) {
       best = candidate;
       low = length + 1;
     } else {

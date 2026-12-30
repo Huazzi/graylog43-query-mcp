@@ -177,25 +177,36 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 | `sort` | `desc` | 按 `timestamp` 排序，`desc` 最新在前，`asc` 最早在前 |
 | `limit` / `offset` | 50 / 0 | 请求的最多条数和已跳过的条数 |
 | `message_max_chars` | 8192 | 分别限制 `message` 和 `full_message` 的长度，设为 `0` 关闭单字段截断 |
-| `max_total_chars` | 64000 | 限制 `JSON.stringify(messages).length`，包括方括号、逗号、转义字符和截断标记。正整数最小为 `2`（空数组 `[]` 占两个字符），设为 `0` 关闭总量限制 |
+| `max_response_bytes` | 180000 | 整页 MCP 工具结果的 UTF-8 字节上限。设为 `0` 关闭整页预算，正整数最小为 `2` |
+| `max_total_chars` | 同上 | 兼容别名，按与 `max_response_bytes` 相同的字节口径计量。两者同时传入时，优先使用 `max_response_bytes`，包括值为 `0` 时 |
 
 每条消息省略缺失和 `null` 字段。选中 `level` 且值为 0–7 的整数时，消息会附带 syslog `level_name`。默认保留内容不同的 `full_message`。只有同时返回 `message` 且两者原文相同，才省略 `full_message`。单独选择 `["full_message"]` 可保留该字段。
 
 响应顶层始终保留 `from`、`to` 和 `took_ms`。绝对查询中，若 Graylog 未返回某个时间边界，服务会用请求中规范化后的对应时间补全。无法确定的元数据为 `null`。
 
-总量超限时，服务按顺序返回能放下的前几条。若首条就超限，会尝试缩短其 `message`、`full_message`、`source` 或 `app_name`。两种限制截断的字段都会追加 `…`，并在该条消息的 `truncated_fields` 中各列一次。仅当总量限制导致少返回记录或缩短首条时，响应才包含 `"budget_truncated": true`。若连缩短后的首条也放不下，`returned` 为 0，请增大预算或减少字段后重试。
+整页预算包括消息、查询和时间等元数据、续查提示、截断标记以及外层 JSON 转义。设 `page` 为返回的搜索结果，计量方式如下。
+
+```js
+Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(page) }] }), "utf8")
+```
+
+JSON-RPC 的请求 ID、协议外壳和换行另占空间。默认预算为这些开销留出余量，500 条长日志的 stdio 回归测试要求完整帧小于 200000 字节。提高或关闭预算可能产生更大的帧。
+
+服务按顺序返回能放下的前几条。若首条就超限，会尝试缩短其 `message`、`full_message`、`source` 或 `app_name`。两种限制截断的字段都会追加 `…`，并在该条消息的 `truncated_fields` 中各列一次。仅当整页预算导致少返回记录或缩短首条时，响应才包含 `"budget_truncated": true`。若连缩短后的首条也放不下，`returned` 为 0。若空页元数据也超出预算，工具会报错。此时请增大预算后重试。
 
 ### 续查同一个时间窗
 
 Graylog 4.3.0 至 4.3.11 的旧版相对和绝对搜索接口会忽略 `offset`，导致翻页时重复返回开头的记录。上游在 4.3.12 修复了这个问题，详见 [Graylog 问题 #14571](https://github.com/Graylog2/graylog2-server/issues/14571) 和[修复补丁 #14575](https://github.com/Graylog2/graylog2-server/pull/14575/files)。
 
-两个工具在所有版本上都从 `offset=0` 请求前 `offset + limit` 条记录，在本地跳过前 `offset` 条，最多取 `limit` 条，再筛选字段并应用字符预算。`total_results` 保留 Graylog 报告的匹配总数。偏移越大，每页重复传输和解析的记录越多。取最大值 `offset=1000`、`limit=500` 时，单次最多向 Graylog 请求 1500 条。`max_total_chars` 只限制返回给调用方的消息数组。
+两个工具在所有版本上都从 `offset=0` 请求前 `offset + limit` 条记录，在本地跳过前 `offset` 条，最多取 `limit` 条，再筛选字段并应用整页字节预算。`total_results` 保留 Graylog 报告的匹配总数。偏移越大，每页重复传输和解析的记录越多。取最大值 `offset=1000`、`limit=500` 时，单次最多向 Graylog 请求 1500 条。整页预算只约束 MCP 返回给调用方的结果。
 
 1. **固定时间窗。** 若首查使用 `search_stream`，用响应中的 `from` 和 `to` 改调 `search_stream_absolute`。翻页时显式传入这两个时间，保持 Stream、查询条件和排序不变。重复使用相对时间或省略 `to` 会让时间窗移动。
 2. **按实际条数翻页。** 仅当 `offset + returned < total_results` 时，`has_more` 为 `true`。还有结果、已返回至少一条且新偏移量不超过 1000 时，用 `next_offset` 作为下一页的 `offset`。例如请求 50 条，预算只容纳 7 条，首批从 0 开始时下一页从 7 开始。
-3. **超过偏移上限后缩小窗口。** 将 `offset` 重置为 0。降序时用 `next_window_to` 替换 `to`，升序时用 `next_window_from` 替换 `from`，另一端保持不变。提示取自最后一条已返回消息的原始时间戳，即使 `fields` 未选择 `timestamp` 也能获得。若原始时间戳缺失，则无时间提示。
+3. **到达偏移上限后缩小窗口。** 新偏移量正好为 1000 时，服务会保留 `next_offset` 并尝试给出候选窗口。超过 1000 时只尝试给出候选窗口。使用候选窗口时，将 `offset` 重置为 0，降序用 `next_window_to` 替换 `to`，升序用 `next_window_from` 替换 `from`，另一端保持不变。
 
-**时间边界的限制**　相同时间戳的多条消息没有唯一的次序。沿用边界时间可能重复，直接加减 1 毫秒可能漏掉同一时刻的其他消息。若窗口不再缩小，请细化查询条件。需要完整批量日志时，可用[日志下载 CLI](#日志下载-cli) 按 `_id` 去重。
+Graylog 4.3 的 [ES6](https://github.com/Graylog2/graylog2-server/blob/4.3.0/graylog-storage-elasticsearch6/src/main/java/org/graylog/storage/elasticsearch6/TimeRangeQueryFactory.java) 和 [ES7](https://github.com/Graylog2/graylog2-server/blob/4.3.0/graylog-storage-elasticsearch7/src/main/java/org/graylog/storage/elasticsearch7/TimeRangeQueryFactory.java) 查询窗口均为 `[from, to)`，含起点、不含终点。即使没有选择 `timestamp`，服务也会读取最后一条已返回消息的原始时间戳。上游形如 `2026-08-14 00:30:00.999` 的无时区时间按 UTC 解析。降序的候选终点为该时间加 1 毫秒（例中为 `2026-08-14T00:30:01.000Z`），升序的候选起点为该时间本身。
+
+**同毫秒记录可能重复。** 这样续查能保留边界毫秒内尚未读取的记录，也会再次读到该毫秒已返回的记录。仅在时间有效且新窗口严格缩小时提供提示。若没有可用提示，请细化查询条件。需要完整批量日志时，可用[日志下载 CLI](#日志下载-cli) 按 `_id` 去重。
 
 ## 诊断与日志
 
@@ -212,7 +223,7 @@ Graylog 4.3.0 至 4.3.11 的旧版相对和绝对搜索接口会忽略 `offset`�
 ## 已知限制
 
 - Graylog 4.3 已移除旧版聚合接口（`/search/universal/relative/terms`、`stats`、`histogram`，自 4.0 起），本项目因此不提供按字段统计、直方图等聚合工具；相关能力需要 Graylog Views API，不在本项目范围内。
-- 需要关闭两种截断时，同时传入 `message_max_chars=0` 和 `max_total_chars=0`。建议配合较小的 `limit` 控制响应大小。
+- 需要关闭两种截断时，同时传入 `message_max_chars=0` 和 `max_response_bytes=0`。建议配合较小的 `limit` 控制响应大小。
 
 ## 网络安全
 

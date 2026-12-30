@@ -22,6 +22,12 @@ function makeConfig(): ServerConfig {
 
 const stream_key = "tst_precision";
 const window = { from: "2026-08-14T00:00:00.000Z", to: "2026-08-14T01:00:00.000Z" };
+const metadata = { stream_key, query: "*", from: null, to: null, took_ms: null };
+
+function resultBytes(page: object): number {
+  const result = { content: [{ type: "text", text: JSON.stringify(page) }] };
+  return Buffer.byteLength(JSON.stringify(result), "utf8");
+}
 
 function searchResponse(rows: object[], total = rows.length): Response {
   return new Response(JSON.stringify({ messages: rows.map((message) => ({ message })), total_results: total }));
@@ -202,7 +208,7 @@ test("projection keeps full_message alone even if the upstream returns equal mes
     return prefixResponse(url, rows);
   });
   const result = await client.search(normalizeSearch("tst", {
-    stream_key, fields: ["full_message"], sort: "asc", offset: 12, limit: 1, max_total_chars: 32,
+    stream_key, fields: ["full_message"], sort: "asc", offset: 12, limit: 1, max_response_bytes: 350,
   }));
   assert.deepEqual(result.messages, [{ full_message: "text" }]);
   assert.equal(result.total_results, 14);
@@ -226,7 +232,7 @@ test("only projected integer syslog levels 0–7 gain names", async () => {
   ]);
 });
 
-test("budget counts escaped JSON, brackets and commas and resumes the exact prefix in a fixed window", async () => {
+test("whole-page budget counts metadata, UTF-8 and nested escaping and resumes at the exact prefix", async () => {
   const rows = [{ message: '一"\n' }, { message: "二\\" }, { message: "三".repeat(60) }, { message: "四" }];
   const requests: URL[] = [];
   const client = new GraylogClient(makeConfig(), async (input) => {
@@ -234,10 +240,15 @@ test("budget counts escaped JSON, brackets and commas and resumes the exact pref
     requests.push(url);
     return prefixResponse(url, rows);
   });
-  const budget = JSON.stringify(rows.slice(0, 2)).length;
-  const page = (offset: number, max_total_chars: number) =>
-    client.searchAbsolute(normalizeAbsoluteSearch("tst", { stream_key, ...window, offset, max_total_chars }));
+  const query = 'message:"中🧵\\test"';
+  const budget = resultBytes({
+    ...metadata, ...window, query, messages: rows.slice(0, 2), total_results: rows.length,
+    returned: 2, has_more: true, next_offset: 2, budget_truncated: true,
+  });
+  const page = (offset: number, max_response_bytes: number) =>
+    client.searchAbsolute(normalizeAbsoluteSearch("tst", { stream_key, ...window, query, offset, max_response_bytes }));
   const first = await page(0, budget);
+  assert.equal(resultBytes(first), budget);
   assert.deepEqual(first.messages, rows.slice(0, 2));
   assert.equal(first.returned, 2);
   assert.equal(first.has_more, true);
@@ -251,16 +262,20 @@ test("budget counts escaped JSON, brackets and commas and resumes the exact pref
   assert.equal(last.next_offset, undefined);
   assert.ok(!("budget_truncated" in last));
   assert.deepEqual((await page(0, budget - 1)).messages, rows.slice(0, 1));
+  const alias = await client.searchAbsolute(normalizeAbsoluteSearch("tst", {
+    stream_key, ...window, query, max_total_chars: budget,
+  }));
+  assert.deepEqual(alias, first);
 });
 
 test("zero total budget returns a large page while the independent field cap still applies", async () => {
-  const rows = [{ message: "a".repeat(70_000) }, { message: "b".repeat(70_000) }];
+  const rows = [{ message: "甲".repeat(70_000) }, { message: "乙".repeat(70_000) }];
   const client = new GraylogClient(makeConfig(), async () => searchResponse(rows));
   const result = await client.search(normalizeSearch("tst", {
-    stream_key, max_total_chars: 0, message_max_chars: 40_000,
+    stream_key, max_response_bytes: 0, max_total_chars: 512, message_max_chars: 40_000,
   }));
   assert.equal(result.returned, 2);
-  assert.ok(JSON.stringify(result.messages).length > 64_000);
+  assert.ok(resultBytes(result) > 180_000);
   assert.ok(!("budget_truncated" in result));
   assert.deepEqual(result.messages[1]?.truncated_fields, ["message"]);
   const unlimited = await client.search(normalizeSearch("tst", {
@@ -269,13 +284,40 @@ test("zero total budget returns a large page while the independent field cap sti
   assert.deepEqual(unlimited.messages, rows);
 });
 
+test("a complete page can fit when a shorter prefix plus continuation metadata would not", async () => {
+  const rows = [{ message: "a" }, { message: "b" }];
+  const client = new GraylogClient(makeConfig(), async () => searchResponse(rows));
+  const complete = { ...metadata, total_results: 2, returned: 2, messages: rows, has_more: false };
+  const max_response_bytes = resultBytes(complete);
+  const result = await client.search(normalizeSearch("tst", { stream_key, max_response_bytes }));
+  assert.deepEqual(result, complete);
+});
+
+test("shortening full_message for the whole page preserves the message and counts the next offset", async () => {
+  const rows = [
+    { message: "short", full_message: '中🧵 "escape"\t\n\\'.repeat(1_000) },
+    { message: "next" },
+  ];
+  const client = new GraylogClient(makeConfig(), async () => searchResponse(rows));
+  const page = await client.search(normalizeSearch("tst", {
+    stream_key, message_max_chars: 0, max_response_bytes: 8_192,
+  }));
+  assert.ok(resultBytes(page) <= 8_192);
+  assert.equal(page.returned, 1);
+  assert.equal(page.messages[0]?.message, "short");
+  assert.match(page.messages[0]?.full_message ?? "", /…$/);
+  assert.deepEqual(page.messages[0]?.truncated_fields, ["full_message"]);
+  assert.equal(page.next_offset, 1);
+  assert.equal(page.budget_truncated, true);
+});
+
 test("a single oversized first row makes progress within budget and reports budget truncation", async () => {
   const client = new GraylogClient(makeConfig(), async () => searchResponse([{
     message: '⚠️"\n'.repeat(1000), full_message: "stack\n".repeat(1000),
   }]));
-  const result = await client.search(normalizeSearch("tst", { stream_key, max_total_chars: 180 }));
+  const result = await client.search(normalizeSearch("tst", { stream_key, max_response_bytes: 512, max_total_chars: 0 }));
   assert.equal(result.returned, 1);
-  assert.ok(JSON.stringify(result.messages).length <= 180);
+  assert.ok(resultBytes(result) <= 512);
   assert.match(result.messages[0]?.message ?? "", /…$/);
   assert.match(result.messages[0]?.full_message ?? "", /…$/);
   assert.deepEqual(result.messages[0]?.truncated_fields, ["message", "full_message"]);
@@ -292,11 +334,14 @@ test("first-row fitting includes every marker in the budget and preserves existi
     message: "…", full_message: "…", source: "…", app_name: "…",
     truncated_fields: ["message", "full_message", "source", "app_name"],
   }];
-  const budget = JSON.stringify(minimum).length;
+  const budget = resultBytes({
+    ...metadata, messages: minimum, total_results: 1, returned: 1, has_more: false, budget_truncated: true,
+  });
   const page = (max_total_chars: number) =>
     client.search(normalizeSearch("tst", { stream_key, message_max_chars: 50, max_total_chars }));
   const exact = await page(budget);
   assert.deepEqual(exact.messages, minimum);
+  assert.equal(resultBytes(exact), budget);
   assert.equal(exact.budget_truncated, true);
   assert.deepEqual((await page(budget - 1)).messages, []);
 });
@@ -306,14 +351,24 @@ test("short metadata stays intact when its truncation marker costs more than it 
     searchResponse([{ source: "api", message: "x".repeat(100) }]));
   const expected = [{ source: "api", message: "…", truncated_fields: ["message"] }];
   const result = await client.search(normalizeSearch("tst", {
-    stream_key, max_total_chars: JSON.stringify(expected).length,
+    stream_key, max_response_bytes: resultBytes({
+      ...metadata, messages: expected, total_results: 1, returned: 1, has_more: false, budget_truncated: true,
+    }),
   }));
   assert.deepEqual(result.messages, expected);
 });
 
 test("an unrepresentable first row cannot advance the offset or generate a time cursor", async () => {
   const client = new GraylogClient(makeConfig(), async () => searchResponse([{ timestamp: window.to }]));
-  const result = await client.search(normalizeSearch("tst", { stream_key, max_total_chars: 2 }));
+  const budget = resultBytes({
+    ...metadata, messages: [], total_results: 1, returned: 0, has_more: true, budget_truncated: true,
+  });
+  const result = await client.search(normalizeSearch("tst", { stream_key, max_response_bytes: budget }));
+  assert.equal(resultBytes(result), budget);
+  await assert.rejects(
+    client.search(normalizeSearch("tst", { stream_key, max_response_bytes: budget - 1 })),
+    /too small for the search metadata/,
+  );
   assert.deepEqual(result.messages, []);
   assert.equal(result.has_more, true);
   assert.equal(result.budget_truncated, true);
@@ -321,14 +376,17 @@ test("an unrepresentable first row cannot advance the offset or generate a time 
   assert.equal(result.next_window_to, undefined);
 });
 
-test("at the offset cap use the last returned raw timestamp, even when projecting it out", async () => {
-  const boundary = "2026-08-14T00:30:00.000Z";
+test("offset cap hints use the last returned raw millisecond even when timestamp is hidden", async () => {
+  const boundary = "2026-08-14 00:30:00.999";
   for (const sort of ["asc", "desc"] as const) {
+    const asc = sort === "asc";
+    const previous = asc ? "2026-08-14T00:29:59.999Z" : "2026-08-14T00:30:01.999Z";
     const rows = [
-      ...Array.from({ length: 1_000 }, () => ({ message: "x", timestamp: sort === "asc" ? window.from : window.to })),
-      { message: "a", timestamp: sort === "asc" ? window.from : window.to },
+      ...Array.from({ length: 1_000 }, () => ({ message: "x", timestamp: previous })),
+      { message: "a", timestamp: previous },
       { message: "b", timestamp: boundary },
-      { message: "c", timestamp: sort === "asc" ? window.to : window.from },
+      { message: "c".repeat(200), timestamp: boundary },
+      { message: "d", timestamp: asc ? "2026-08-14T00:50:00Z" : window.from },
     ];
     const requests: URL[] = [];
     const client = new GraylogClient(makeConfig(), async (input) => {
@@ -336,15 +394,22 @@ test("at the offset cap use the last returned raw timestamp, even when projectin
       requests.push(url);
       return prefixResponse(url, rows);
     });
-    const page = (offset: number) => client.searchAbsolute(normalizeAbsoluteSearch("tst", {
-      stream_key, ...window, fields: ["message"], offset, sort, limit: 500,
-      max_total_chars: JSON.stringify([{ message: "a" }, { message: "b" }]).length,
-    }));
-    const atLimit = await page(998);
+    const expectedHint = asc
+      ? { next_window_from: "2026-08-14T00:30:00.999Z" }
+      : { next_window_to: "2026-08-14T00:30:01.000Z" };
+    const budget = resultBytes({
+      ...metadata, ...window, total_results: rows.length, returned: 2, budget_truncated: true, has_more: true,
+      messages: [{ message: "a" }, { message: "b" }], ...expectedHint,
+    });
+    const page = (offset: number, limit: number, max_response_bytes: number) =>
+      client.searchAbsolute(normalizeAbsoluteSearch("tst", {
+        stream_key, ...window, fields: ["message"], offset, sort, limit, max_response_bytes,
+      }));
+    const atLimit = await page(998, 2, 0);
     assert.equal(atLimit.next_offset, 1_000);
-    assert.equal(atLimit.next_window_to, undefined);
-    assert.equal(atLimit.next_window_from, undefined);
-    const beyond = await page(1_000);
+    assert.equal(atLimit.next_window_to, asc ? undefined : "2026-08-14T00:30:02.000Z");
+    assert.equal(atLimit.next_window_from, asc ? previous : undefined);
+    const beyond = await page(1_000, 500, budget);
     assert.equal(requests[1]?.searchParams.get("offset"), "0");
     assert.equal(requests[1]?.searchParams.get("limit"), "1500");
     assert.equal(requests[1]?.searchParams.get("sort"), `timestamp:${sort}`);
@@ -352,9 +417,52 @@ test("at the offset cap use the last returned raw timestamp, even when projectin
     assert.equal(beyond.budget_truncated, true);
     assert.deepEqual(beyond.messages, [{ message: "a" }, { message: "b" }]);
     assert.equal(beyond.next_offset, undefined);
-    assert.equal(beyond.next_window_to, sort === "desc" ? boundary : undefined);
-    assert.equal(beyond.next_window_from, sort === "asc" ? boundary : undefined);
+    assert.equal(beyond.next_window_to, expectedHint.next_window_to);
+    assert.equal(beyond.next_window_from, expectedHint.next_window_from);
+    assert.equal(resultBytes(beyond), budget);
+    const narrowed = normalizeAbsoluteSearch("tst", {
+      stream_key, from: beyond.next_window_from ?? window.from, to: beyond.next_window_to ?? window.to,
+    });
+    assert.ok(narrowed.from <= "2026-08-14T00:30:00.999Z" && "2026-08-14T00:30:00.999Z" < narrowed.to);
+    const shorter = await page(1_000, 500, budget - 1);
+    assert.equal(shorter.returned, 1);
+    assert.equal(shorter.next_window_to, atLimit.next_window_to);
+    assert.equal(shorter.next_window_from, atLimit.next_window_from);
   }
+});
+
+test("relative window bounds use UTC and hints never repeat or expand the current window", async () => {
+  for (const [sort, timestamp] of [
+    ["asc", "2026-08-14 00:00:00.000"],
+    ["desc", "2026-08-14 00:59:59.999"],
+    ["desc", "2026-08-14T01:00:00Z"],
+    ["asc", "invalid"],
+    ["desc", null],
+  ] as const) {
+    const client = new GraylogClient(makeConfig(), async () => Response.json({
+      from: "2026-08-14 00:00:00", to: "2026-08-14 01:00:00.000",
+      messages: Array.from({ length: 1_001 }, () => ({ message: { timestamp } })),
+      total_results: 1_002,
+    }));
+    const result = await client.search(normalizeSearch("tst", { stream_key, sort, offset: 1_000, limit: 1 }));
+    assert.equal(result.from, window.from);
+    assert.equal(result.to, window.to);
+    assert.equal(result.has_more, true);
+    assert.equal(result.next_offset, undefined);
+    assert.equal(result.next_window_from, undefined);
+    assert.equal(result.next_window_to, undefined);
+  }
+});
+
+test("relative responses cannot suggest windows rejected by the absolute time policy", async () => {
+  const client = new GraylogClient(makeConfig(), async () => Response.json({
+    from: window.from, to: "2026-08-15T00:00:00Z",
+    messages: Array.from({ length: 1_001 }, () => ({ message: { timestamp: "2026-08-14 18:00:00.000" } })),
+    total_results: 1_002,
+  }));
+  const result = await client.search(normalizeSearch("tst", { stream_key, offset: 1_000, limit: 1 }));
+  assert.equal(result.has_more, true);
+  assert.equal(result.next_window_to, undefined);
 });
 
 test("a 500-row page of long messages stays under 200 KB UTF-8 by default", async () => {
@@ -368,6 +476,6 @@ test("a 500-row page of long messages stays under 200 KB UTF-8 by default", asyn
   assert.equal(result.total_results, 500);
   assert.equal(result.next_offset, result.returned);
   assert.equal(result.budget_truncated, true);
-  assert.ok(JSON.stringify(result.messages).length <= 64_000);
+  assert.ok(resultBytes(result) <= 180_000);
   assert.ok(Buffer.byteLength(JSON.stringify(result), "utf8") < 200_000);
 });

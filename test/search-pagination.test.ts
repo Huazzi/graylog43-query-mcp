@@ -96,7 +96,7 @@ test("long-log search stays under 200 KB and resumes at the first omitted record
       budget_truncated?: boolean;
       has_more: boolean;
       next_offset: number;
-      messages: Array<{ timestamp: string; message?: string; full_message?: string }>;
+      messages: Array<{ timestamp?: string; message?: string; full_message?: string; truncated_fields?: string[] }>;
     };
     return {
       page, wireBytes, textBytes: Buffer.byteLength(body, "utf8"),
@@ -151,4 +151,18 @@ test("long-log search stays under 200 KB and resumes at the first omitted record
   assert.equal(next.page.next_offset, first.returned + next.page.returned);
   context.diagnostic(`absolute continuation: offset ${first.next_offset}, ` +
     `first record ${next.page.messages[0]?.timestamp}, next offset ${next.page.next_offset}`);
+
+  const small = await search("search_stream", { ...args, max_response_bytes: 512 });
+  assert.ok(small.resultBytes <= 512);
+  assert.equal(small.page.returned, 1);
+  assert.equal(small.page.next_offset, 1);
+  assert.equal(small.page.budget_truncated, true);
+  assert.equal(small.page.messages[0]?.timestamp, logs[0]?.timestamp);
+  assert.deepEqual(small.page.messages[0]?.truncated_fields, ["message", "full_message"]);
+
+  const { result } = await request("tools/call", {
+    name: "search_stream", arguments: { ...args, max_response_bytes: 256 },
+  }) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]?.text ?? "", /increase.*max_response_bytes/i);
 });

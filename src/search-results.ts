@@ -31,7 +31,7 @@ type SearchMessage = {
   app_name?: string;
   message?: string;
   full_message?: string;
-  truncated_fields?: Array<(typeof TRUNCATABLE_FIELDS)[number]>;
+  truncated_fields?: SearchField[];
 };
 
 export type SearchResult = {
@@ -70,7 +70,7 @@ export function mapSearchResponse(response: GraylogSearchResponse, search: Searc
     if (truncated) page.budget_truncated = true;
     if (page.has_more && returned > 0) {
       if (next <= maxOffset) page.next_offset = next;
-      if (next >= maxOffset) addWindowHint(page, search, rows[returned - 1]?.message?.timestamp);
+      else addWindowHint(page, search, rows[returned - 1]?.message?.timestamp);
     }
     return page;
   }
@@ -99,11 +99,13 @@ export function mapSearchResponse(response: GraylogSearchResponse, search: Searc
 
   if (messages[0]) {
     const page = pageFor(1, true);
-    const first = fitFirstMessage(messages[0], budget - toolResultBytes(page));
-    if (first) {
-      page.messages.push(first);
-      return page;
+    const remaining = budget - toolResultBytes(page);
+    const first = fitFirstMessage(messages[0], remaining) ?? summarizeFirstMessage(messages[0], remaining);
+    if (!first) {
+      throw new Error("Cannot fit the first message summary and page metadata. Increase max_response_bytes or use 0.");
     }
+    page.messages.push(first);
+    return page;
   }
   const empty = pageFor(0);
   if (budget > 0 && toolResultBytes(empty) > budget) {
@@ -222,4 +224,21 @@ function fitFirstMessage(row: SearchMessage, budget: number): SearchMessage | un
     }
   }
   return best;
+}
+
+function summarizeFirstMessage(row: SearchMessage, budget: number): SearchMessage | undefined {
+  // If even ellipses cost too much, omit text fields and keep the timestamp as long as possible.
+  const summary = { ...row };
+  const hasText = TRUNCATABLE_FIELDS.some((field) => row[field] !== undefined);
+  const markers = new Set(row.truncated_fields);
+  for (const field of ["full_message", "message", "app_name", "source", "level", "timestamp"] as const) {
+    if (summary[field] === undefined) continue;
+    delete summary[field];
+    if (field === "level") delete summary.level_name;
+    markers.add(field);
+    // A projection of just timestamp/level has no text fields to identify the omission.
+    summary.truncated_fields = hasText ? TRUNCATABLE_FIELDS.filter((name) => markers.has(name)) : [...markers];
+    if (escapedBytes(summary) <= budget) return summary;
+  }
+  return undefined;
 }

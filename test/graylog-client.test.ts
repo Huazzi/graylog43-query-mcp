@@ -343,7 +343,11 @@ test("first-row fitting includes every marker in the budget and preserves existi
   assert.deepEqual(exact.messages, minimum);
   assert.equal(resultBytes(exact), budget);
   assert.equal(exact.budget_truncated, true);
-  assert.deepEqual((await page(budget - 1)).messages, []);
+  const summary = await page(budget - 1);
+  assert.equal(summary.returned, 1);
+  assert.equal(summary.budget_truncated, true);
+  assert.deepEqual(summary.messages[0]?.truncated_fields, minimum[0]?.truncated_fields);
+  assert.ok(resultBytes(summary) <= budget - 1);
 });
 
 test("short metadata stays intact when its truncation marker costs more than it saves", async () => {
@@ -358,22 +362,60 @@ test("short metadata stays intact when its truncation marker costs more than it 
   assert.deepEqual(result.messages, expected);
 });
 
-test("an unrepresentable first row cannot advance the offset or generate a time cursor", async () => {
-  const client = new GraylogClient(makeConfig(), async () => searchResponse([{ timestamp: window.to }]));
-  const budget = resultBytes({
-    ...metadata, messages: [], total_results: 1, returned: 0, has_more: true, budget_truncated: true,
+test("a 512-byte summary preserves the timestamp, marks omitted text and advances by one", async () => {
+  const first = {
+    timestamp: window.from, source: "测试", app_name: "fixture", level: 3,
+    message: '\u0000长🙂\\"\n'.repeat(1100), full_message: '\u0001详😀\\"\t'.repeat(1100),
+  };
+  const client = new GraylogClient(makeConfig(), async () => searchResponse([first, { message: "next" }], 500));
+  const page = (max_response_bytes: number) =>
+    client.searchAbsolute(normalizeAbsoluteSearch("tst", { stream_key, ...window, max_response_bytes }));
+  const summary = await page(512);
+  assert.ok(resultBytes(summary) <= 512);
+  assert.equal(summary.returned, 1);
+  assert.equal(summary.budget_truncated, true);
+  assert.equal(summary.has_more, true);
+  assert.equal(summary.next_offset, 1);
+  assert.deepEqual(summary.messages, [{
+    timestamp: first.timestamp, source: first.source, app_name: first.app_name, level: 3, level_name: "error",
+    truncated_fields: ["message", "full_message"],
+  }]);
+
+  const minimal = { truncated_fields: ["message", "full_message", "source", "app_name"] };
+  const budget = resultBytes({ ...summary, messages: [minimal] });
+  const exact = await page(budget);
+  assert.deepEqual(exact.messages, [minimal]);
+  assert.equal(resultBytes(exact), budget);
+  await assert.rejects(page(budget - 1), /increase.*max_response_bytes/i);
+});
+
+test("a real empty result remains valid and an impossible first row raises a budget error", async () => {
+  const empty = new GraylogClient(makeConfig(), async () => searchResponse([]));
+  const tiny = normalizeSearch("tst", { stream_key, max_response_bytes: 2 });
+  await assert.rejects(empty.search(tiny), /too small for the search metadata/);
+  const budget = resultBytes({ ...metadata, messages: [], total_results: 0, returned: 0, has_more: false });
+  const search = normalizeSearch("tst", { stream_key, max_response_bytes: budget });
+  const page = await empty.search(search);
+  assert.deepEqual(page.messages, []);
+  assert.equal(page.has_more, false);
+  assert.ok(!("budget_truncated" in page));
+  const nonempty = new GraylogClient(makeConfig(), async () => searchResponse([{ timestamp: window.from }]));
+  await assert.rejects(nonempty.search(search), /increase.*max_response_bytes/i);
+});
+
+test("a metadata-only projection can still fit a marked summary without exposing unselected text", async () => {
+  const row = { timestamp: window.from, level: 3, message: "hidden" };
+  const client = new GraylogClient(makeConfig(), async () => searchResponse([row, row]));
+  const expected = [{ truncated_fields: ["level", "timestamp"] }];
+  const max_response_bytes = resultBytes({
+    ...metadata, messages: expected, total_results: 2, returned: 1, has_more: true, next_offset: 1, budget_truncated: true,
   });
-  const result = await client.search(normalizeSearch("tst", { stream_key, max_response_bytes: budget }));
-  assert.equal(resultBytes(result), budget);
-  await assert.rejects(
-    client.search(normalizeSearch("tst", { stream_key, max_response_bytes: budget - 1 })),
-    /too small for the search metadata/,
-  );
-  assert.deepEqual(result.messages, []);
-  assert.equal(result.has_more, true);
-  assert.equal(result.budget_truncated, true);
-  assert.equal(result.next_offset, undefined);
-  assert.equal(result.next_window_to, undefined);
+  const page = await client.search(normalizeSearch("tst", {
+    stream_key, fields: ["timestamp", "level"], max_response_bytes,
+  }));
+  assert.deepEqual(page.messages, expected);
+  assert.equal(page.next_offset, 1);
+  assert.equal(resultBytes(page), max_response_bytes);
 });
 
 test("offset cap hints use the last returned raw millisecond even when timestamp is hidden", async () => {
@@ -407,8 +449,8 @@ test("offset cap hints use the last returned raw millisecond even when timestamp
       }));
     const atLimit = await page(998, 2, 0);
     assert.equal(atLimit.next_offset, 1_000);
-    assert.equal(atLimit.next_window_to, asc ? undefined : "2026-08-14T00:30:02.000Z");
-    assert.equal(atLimit.next_window_from, asc ? previous : undefined);
+    assert.ok(!("next_window_to" in atLimit));
+    assert.ok(!("next_window_from" in atLimit));
     const beyond = await page(1_000, 500, budget);
     assert.equal(requests[1]?.searchParams.get("offset"), "0");
     assert.equal(requests[1]?.searchParams.get("limit"), "1500");
@@ -426,8 +468,9 @@ test("offset cap hints use the last returned raw millisecond even when timestamp
     assert.ok(narrowed.from <= "2026-08-14T00:30:00.999Z" && "2026-08-14T00:30:00.999Z" < narrowed.to);
     const shorter = await page(1_000, 500, budget - 1);
     assert.equal(shorter.returned, 1);
-    assert.equal(shorter.next_window_to, atLimit.next_window_to);
-    assert.equal(shorter.next_window_from, atLimit.next_window_from);
+    assert.equal(shorter.next_offset, undefined);
+    assert.equal(shorter.next_window_to, asc ? undefined : "2026-08-14T00:30:02.000Z");
+    assert.equal(shorter.next_window_from, asc ? previous : undefined);
   }
 });
 

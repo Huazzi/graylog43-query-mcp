@@ -192,7 +192,9 @@ Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text: JSON.stringif
 
 JSON-RPC 的请求 ID、协议外壳和换行另占空间。默认预算为这些开销留出余量，500 条长日志的 stdio 回归测试要求完整帧小于 200000 字节。提高或关闭预算可能产生更大的帧。
 
-服务按顺序返回能放下的前几条。若首条就超限，会尝试缩短其 `message`、`full_message`、`source` 或 `app_name`。两种限制截断的字段都会追加 `…`，并在该条消息的 `truncated_fields` 中各列一次。仅当整页预算导致少返回记录或缩短首条时，响应才包含 `"budget_truncated": true`。若连缩短后的首条也放不下，`returned` 为 0。若空页元数据也超出预算，工具会报错。此时请增大预算后重试。
+服务按顺序返回能放下的前几条。若首条就超限，会尝试缩短其 `message`、`full_message`、`source` 或 `app_name` 并追加 `…`。若仍然超限，会返回一条精简摘要，按需省略正文和其他字段，尽量保留所选的时间戳。缩短或省略的文本字段在 `truncated_fields` 中各列一次。若该条只有时间和级别，则标记省略的 `timestamp` 或 `level`。
+
+仅当整页预算导致少返回记录、缩短首条或改用摘要时，响应才包含 `"budget_truncated": true`。摘要计入 `returned`，续查从下一条开始。需要查看该条原文时，请增大预算并使用原偏移量重试。如果预算放不下必要的分页信息和最小摘要，工具会明确报错并提示增大 `max_response_bytes`。查询确实没有记录时，只要能容纳空页元数据，仍会正常返回空页。
 
 ### 续查同一个时间窗
 
@@ -202,7 +204,7 @@ Graylog 4.3.0 至 4.3.11 的旧版相对和绝对搜索接口会忽略 `offset`�
 
 1. **固定时间窗。** 若首查使用 `search_stream`，用响应中的 `from` 和 `to` 改调 `search_stream_absolute`。翻页时显式传入这两个时间，保持 Stream、查询条件和排序不变。重复使用相对时间或省略 `to` 会让时间窗移动。
 2. **按实际条数翻页。** 仅当 `offset + returned < total_results` 时，`has_more` 为 `true`。还有结果、已返回至少一条且新偏移量不超过 1000 时，用 `next_offset` 作为下一页的 `offset`。例如请求 50 条，预算只容纳 7 条，首批从 0 开始时下一页从 7 开始。
-3. **到达偏移上限后缩小窗口。** 新偏移量正好为 1000 时，服务会保留 `next_offset` 并尝试给出候选窗口。超过 1000 时只尝试给出候选窗口。使用候选窗口时，将 `offset` 重置为 0，降序用 `next_window_to` 替换 `to`，升序用 `next_window_from` 替换 `from`，另一端保持不变。
+3. **超过偏移上限后缩小窗口。** 续查提示互斥。新偏移量正好为 1000 且还有结果时，只返回 `next_offset`。超过 1000 时才尝试给出候选窗口。使用候选窗口时，将 `offset` 重置为 0，降序用 `next_window_to` 替换 `to`，升序用 `next_window_from` 替换 `from`，另一端保持不变。
 
 Graylog 4.3 的 [ES6](https://github.com/Graylog2/graylog2-server/blob/4.3.0/graylog-storage-elasticsearch6/src/main/java/org/graylog/storage/elasticsearch6/TimeRangeQueryFactory.java) 和 [ES7](https://github.com/Graylog2/graylog2-server/blob/4.3.0/graylog-storage-elasticsearch7/src/main/java/org/graylog/storage/elasticsearch7/TimeRangeQueryFactory.java) 查询窗口均为 `[from, to)`，含起点、不含终点。即使没有选择 `timestamp`，服务也会读取最后一条已返回消息的原始时间戳。上游形如 `2026-08-14 00:30:00.999` 的无时区时间按 UTC 解析。降序的候选终点为该时间加 1 毫秒（例中为 `2026-08-14T00:30:01.000Z`），升序的候选起点为该时间本身。
 

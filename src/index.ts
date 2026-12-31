@@ -134,7 +134,7 @@ function createServer(): McpServer {
       inputSchema: z.object({
         ...commonSearchSchema,
         from: z.string().describe("带时区的 ISO 8601 开始时间戳，例如 2026-08-14T10:00:00.000Z。"),
-        to: z.string().optional().describe("带时区的 ISO 8601 结束时间戳。默认为当前时间。"),
+        to: z.string().optional().describe(`带时区的 ISO 8601 结束时间戳，默认为当前时间，必须晚于 from。查询窗口为 to - from。${windowLimits}`),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },

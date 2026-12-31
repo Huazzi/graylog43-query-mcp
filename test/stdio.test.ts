@@ -92,6 +92,10 @@ async function verifyTools(context: test.TestContext, profile: Profile): Promise
     if (name === "search_stream") {
       assert.equal((inputSchema.properties.range_seconds as { maximum: number }).maximum, policy.maxRangeSeconds);
     }
+    const windowField = name === "search_stream" ? "range_seconds" : "to";
+    const { description } = inputSchema.properties[windowField] as { description: string };
+    assert.ok(description.includes(`${policy.maxRangeSeconds} 秒`));
+    assert.ok(description.includes(`${policy.maxWildcardRangeSeconds} 秒`));
     for (const key of ["fields", "sort"]) assert.ok(inputSchema.properties[key]);
     for (const key of ["max_response_bytes", "max_total_chars"]) {
       const budget = inputSchema.properties[key] as { anyOf: Array<{ const?: number; minimum?: number }> };

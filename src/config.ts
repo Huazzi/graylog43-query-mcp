@@ -6,7 +6,11 @@ export type ServerConfig = {
   baseUrl: URL;
   token: string;
   streamIds: Record<StreamKey, string>;
+  timeoutMs?: number;
 };
+
+export const DEFAULT_TIMEOUT_MS = 20_000;
+const MAX_TIMEOUT_MS = 120_000;
 
 export function loadConfig(argv = process.argv.slice(2), env = process.env): ServerConfig {
   const profile = loadProfile(argv, env.GRAYLOG_PROFILE);
@@ -20,7 +24,13 @@ export function loadConfig(argv = process.argv.slice(2), env = process.env): Ser
     streamIds[streamKey] = required(env, `GRAYLOG_${prefix}_${suffix}_STREAM_ID`);
   }
 
-  return { profile, baseUrl, token, streamIds };
+  const rawTimeout = env.GRAYLOG_TIMEOUT_MS?.trim();
+  const timeoutMs = rawTimeout === undefined || rawTimeout === "" ? DEFAULT_TIMEOUT_MS : Number(rawTimeout);
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new Error(`GRAYLOG_TIMEOUT_MS must be an integer from 1 to ${MAX_TIMEOUT_MS}.`);
+  }
+
+  return { profile, baseUrl, token, streamIds, timeoutMs };
 }
 
 function loadProfile(argv: string[], environmentProfile: string | undefined): Profile {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ServerConfig } from "../src/config.js";
+import { loadConfig, type ServerConfig } from "../src/config.js";
 import { GraylogClient } from "../src/graylog-client.js";
 import { Logger } from "../src/logger.js";
 import { normalizeAbsoluteSearch, normalizeSearch } from "../src/policy.js";
@@ -168,6 +168,109 @@ test("logs a warning with the HTTP status when Graylog returns an error", async 
   assert.equal(entry.level, "warn");
   assert.equal(entry.status, 503);
   assert.match(String(entry.message), /HTTP error/);
+});
+
+test("reports only bounded positions from structured Graylog 400 search errors", async () => {
+  const privateText = 'private-query "password"';
+  const cases = [
+    { response: () => Response.json({ type: "DetailedError", message: privateText, details: [privateText], line: 1, column: 9 }, { status: 400 }),
+      expected: /HTTP 400\. Lucene query syntax error at line 1, column 9/ },
+    { response: () => Response.json({ type: "ApiError", message: `Cannot parse '${privateText}'` }, { status: 400 }),
+      expected: /HTTP 400\. Lucene could not parse the query/ },
+    { response: () => Response.json({ line: privateText, column: -1, message: privateText }, { status: 400 }),
+      expected: /HTTP 400\. Check the Lucene query syntax and search parameters/ },
+    { response: () => Response.json({ line: 1, column: 9, details: [privateText.repeat(1000)] }, { status: 400 }),
+      expected: /HTTP 400\. Check the Lucene query syntax and search parameters/ },
+    { response: () => new Response(privateText, { status: 400 }),
+      expected: /HTTP 400\. Check the Lucene query syntax and search parameters/ },
+  ];
+  for (const { response, expected } of cases) {
+    const lines: string[] = [];
+    let attempts = 0;
+    const client = new GraylogClient(makeConfig(), async () => {
+      attempts++;
+      return response();
+    }, new Logger("debug", (line) => lines.push(line)));
+    await assert.rejects(client.search(normalizeSearch("tst", { stream_key, query: privateText })), (error: Error) => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /private-query|password/);
+      assert.ok(error.message.length <= 240);
+      return true;
+    });
+    assert.equal(attempts, 1);
+    assert.doesNotMatch(lines.join("\n"), /private-query|password/);
+  }
+});
+
+test("classifies authentication, authorization and transient responses with bounded retry", async () => {
+  for (const [status, hint] of [[401, /token is valid/], [403, /token's permissions/]] as const) {
+    let attempts = 0;
+    const client = new GraylogClient(makeConfig(), async () => {
+      attempts++;
+      return new Response("private", { status });
+    });
+    await assert.rejects(client.getSystemInfo(), hint);
+    assert.equal(attempts, 1);
+  }
+
+  let attempts = 0;
+  const client = new GraylogClient(makeConfig(), async () => ++attempts === 1
+    ? new Response("private", { status: 429, headers: { "Retry-After": "0" } })
+    : Response.json({ version: "4.3.0" }));
+  assert.deepEqual(await client.getSystemInfo(), { profile: "tst", version: "4.3.0" });
+  assert.equal(attempts, 2);
+
+  let failedAttempts = 0;
+  const failure = new GraylogClient(makeConfig(), async () => {
+    failedAttempts++;
+    return new Response("private", { status: 502 });
+  });
+  await assert.rejects(failure.getSystemInfo(), /HTTP 502\. Retried once/);
+  assert.equal(failedAttempts, 2);
+});
+
+test("classifies network errors without exposing messages or nested causes", async () => {
+  const failures = [
+    [new DOMException("private", "TimeoutError"), /timed out/],
+    [Object.assign(new Error("private"), { code: "ENOTFOUND" }), /DNS resolution/],
+    [new AggregateError([Object.assign(new Error("private"), { code: "ECONNREFUSED" })]), /ECONNREFUSED/],
+    [Object.assign(new Error("private"), { code: "ECONNRESET" }), /ECONNRESET/],
+    [Object.assign(new Error("private"), { code: "CERT_HAS_EXPIRED" }), /TLS certificate validation failed/],
+  ] as const;
+  for (const [cause, hint] of failures) {
+    const lines: string[] = [];
+    const client = new GraylogClient(makeConfig(), async () => {
+      throw new TypeError("private", { cause });
+    }, new Logger("debug", (line) => lines.push(line)));
+    await assert.rejects(client.getSystemInfo(), (error: Error) => {
+      assert.match(error.message, hint);
+      assert.doesNotMatch(error.message, /private/);
+      return true;
+    });
+    assert.doesNotMatch(lines.join("\n"), /private/);
+  }
+});
+
+test("loads a configurable timeout and applies it to a request", async () => {
+  const env = {
+    GRAYLOG_TST_BASE_URL: "http://graylog.example:9000",
+    GRAYLOG_TST_TOKEN: "test-token",
+    GRAYLOG_TST_PRECISION_STREAM_ID: "precision",
+    GRAYLOG_TST_WORKFLOW_STREAM_ID: "workflow",
+  };
+  assert.equal(loadConfig(["--profile", "tst"], env).timeoutMs, 20_000);
+  assert.throws(() => loadConfig(["--profile", "tst"], { ...env, GRAYLOG_TIMEOUT_MS: "0" }), /GRAYLOG_TIMEOUT_MS/);
+  assert.throws(() => loadConfig(["--profile", "tst"], { ...env, GRAYLOG_TIMEOUT_MS: "120001" }), /GRAYLOG_TIMEOUT_MS/);
+  const config = loadConfig(["--profile", "tst"], { ...env, GRAYLOG_TIMEOUT_MS: "5" });
+  assert.equal(config.timeoutMs, 5);
+  const client = new GraylogClient(config, async (_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(Response.json({ version: "late" })), 2_000);
+    init?.signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(init.signal?.reason);
+    }, { once: true });
+  }));
+  await assert.rejects(client.getSystemInfo(), /timed out after 5 ms/);
 });
 
 test("deduplicates raw message text, omits nulls and marks only shortened fields", async () => {

@@ -1,4 +1,6 @@
-import type { ServerConfig } from "./config.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { DEFAULT_TIMEOUT_MS, type ServerConfig } from "./config.js";
+import { discardBody, httpError, networkReason, retryDelay } from "./graylog-errors.js";
 import { createLogger, type Logger } from "./logger.js";
 import { POLICIES, type NormalizedAbsoluteSearch, type NormalizedSearch, type StreamKey } from "./policy.js";
 import { mapSearchResponse, type GraylogSearchResponse, type SearchResult } from "./search-results.js";
@@ -7,7 +9,7 @@ export type { SearchResult } from "./search-results.js";
 
 type FetchFunction = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-type RequestOptions = { timeoutMs?: number; label?: string };
+type RequestOptions = { export?: boolean; queryErrors?: boolean };
 
 export type ExportQuery = {
   streamKey: StreamKey;
@@ -61,7 +63,7 @@ export class GraylogClient {
       fields: [...fields].join(","),
     }).toString();
 
-    const response = await this.requestJson<GraylogSearchResponse>(url);
+    const response = await this.requestJson<GraylogSearchResponse>(url, true);
     const messages = (response.messages ?? []).slice(search.offset, pageEnd);
     return mapSearchResponse({ ...response, messages }, search, POLICIES[this.config.profile].maxOffset);
   }
@@ -115,48 +117,69 @@ export class GraylogClient {
     return new URL(path, this.config.baseUrl);
   }
 
-  private async requestJson<T>(url: URL): Promise<T> {
-    const response = await this.request(url);
+  private async requestJson<T>(url: URL, queryErrors = false): Promise<T> {
+    const response = await this.request(url, { queryErrors });
     try {
       return (await response.json()) as T;
-    } catch {
+    } catch (error) {
+      const reason = networkReason(error);
+      if (reason) throw this.failNetwork(url, "response", reason);
       this.logger.warn("Graylog returned an invalid JSON response.", { path: url.pathname });
       throw new Error("Graylog returned an invalid JSON response.");
     }
   }
 
   private async request(url: URL, options: RequestOptions = {}): Promise<Response> {
-    const { timeoutMs = 20_000, label = "request" } = options;
+    const label = options.export ? "export" : "request";
+    const timeoutMs = options.export ? 300_000 : this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const authorization = `Basic ${Buffer.from(`${this.config.token}:token`).toString("base64")}`;
     const startedAt = Date.now();
     const timing = (status?: number) => ({ path: url.pathname, status, took_ms: Date.now() - startedAt });
 
-    let response: Response;
-    try {
-      response = await this.fetchImpl(url, {
-        headers: {
-          Accept: "application/json",
-          Authorization: authorization,
-          "X-Requested-By": "graylog43-query-mcp",
-        },
-        signal: AbortSignal.timeout(timeoutMs),
+    for (let attempt = 1; ; attempt++) {
+      const signal = AbortSignal.timeout(timeoutMs);
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, {
+          headers: {
+            Accept: "application/json",
+            Authorization: authorization,
+            "X-Requested-By": "graylog43-query-mcp",
+          },
+          signal,
+        });
+      } catch (error) {
+        const reason = signal.aborted
+          ? `timed out after ${timeoutMs} ms. Narrow the time window or check Graylog availability`
+          : networkReason(error);
+        throw this.failNetwork(url, label, reason ?? "failed before receiving a response. Check connectivity");
+      }
+
+      if (response.ok) {
+        this.logger.debug(`Graylog ${label} succeeded.`, timing(response.status));
+        return response;
+      }
+
+      const waitMs = !options.export && attempt === 1 ? retryDelay(response) : undefined;
+      this.logger.warn(`Graylog ${label} failed with an HTTP error status.`, {
+        ...timing(response.status), attempt, retry_ms: waitMs,
       });
-    } catch {
-      this.logger.warn(`Graylog ${label} failed before receiving a response.`, timing());
-      throw new Error(`Graylog ${label} failed before receiving a response.`);
+      if (waitMs === undefined) {
+        throw await httpError(response, label, options.queryErrors === true, attempt > 1);
+      }
+      discardBody(response);
+      await delay(waitMs);
     }
+  }
 
-    if (!response.ok) {
-      this.logger.warn(`Graylog ${label} failed with an HTTP error status.`, timing(response.status));
-      throw new Error(`Graylog ${label} failed with HTTP ${response.status}.`);
-    }
-
-    this.logger.debug(`Graylog ${label} succeeded.`, timing(response.status));
-    return response;
+  private failNetwork(url: URL, label: string, reason: string): Error {
+    const message = `Graylog ${label} ${reason}.`;
+    this.logger.warn(message, { path: url.pathname });
+    return new Error(message);
   }
 
   private async requestStream(url: URL): Promise<Response> {
-    return this.request(url, { timeoutMs: 300_000, label: "export" });
+    return this.request(url, { export: true });
   }
 }
 

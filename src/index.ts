@@ -16,6 +16,7 @@ import {
   MIN_POSITIVE_RESPONSE_BYTES,
   normalizeAbsoluteSearch,
   normalizeSearch,
+  POLICIES,
   SEARCH_FIELDS,
   SEARCH_SORTS,
   STREAM_METADATA,
@@ -30,12 +31,17 @@ if (!firstAllowedKey) {
   throw new Error(`No streams are configured for profile ${config.profile}.`);
 }
 const streamKeySchema = z.enum([firstAllowedKey, ...allowedKeys.slice(1)]);
+const policy = POLICIES[config.profile];
+const windowLimits = `普通查询最长 ${policy.maxRangeSeconds} 秒，单独使用 *、*:* 或 field:* 时最长 ${policy.maxWildcardRangeSeconds} 秒。`;
+const searchErrorHint = "HTTP 400 时检查查询语法和参数。HTTP 401/403 时检查当前 profile 的 API Token 和权限。";
 const responseBudgetSchema = z.union([z.literal(0), z.number().int().min(MIN_POSITIVE_RESPONSE_BYTES)]).optional();
 const commonSearchSchema = {
   stream_key: streamKeySchema.describe("list_allowed_streams 返回的逻辑 Stream key。"),
   query: z.string().max(1_024).optional().describe("Graylog/Lucene 查询语句。默认为 *。"),
-  limit: z.number().int().positive().optional().describe("返回的最大消息条数。"),
-  offset: z.number().int().nonnegative().optional().describe("结果偏移量，续查时使用返回的 next_offset。"),
+  limit: z.number().int().positive().max(policy.maxLimit).optional()
+    .describe(`最大返回条数，默认 ${policy.defaultLimit}。`),
+  offset: z.number().int().nonnegative().max(policy.maxOffset).optional()
+    .describe("结果偏移量，默认 0。续查时使用返回的 next_offset。"),
   fields: z.array(z.enum(SEARCH_FIELDS)).min(1).optional().describe("要返回的字段，默认选择全部六项。"),
   sort: z.enum(SEARCH_SORTS).optional().describe("按 timestamp 排序，默认 desc（最新在前）。"),
   message_max_chars: z.number().int().min(0).max(MAX_MESSAGE_MAX_CHARS).optional()
@@ -82,7 +88,7 @@ function createServer(): McpServer {
     "list_allowed_streams",
     {
       title: "列出允许的 Graylog Stream",
-      description: "列出本 MCP 进程可用的逻辑 Stream 名称。有意不返回 Stream ID。",
+      description: "列出当前 profile 可用的逻辑 Stream 和 search_policy 中的查询默认值及上限。",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
@@ -92,7 +98,7 @@ function createServer(): McpServer {
         title: STREAM_METADATA[streamKey].title,
         environment: config.profile === "prd" ? "正式" : "非正式",
       }));
-      return toolResult({ profile: config.profile, streams });
+      return toolResult({ profile: config.profile, streams, search_policy: policy });
     },
   );
 
@@ -101,10 +107,11 @@ function createServer(): McpServer {
     {
       title: "搜索允许的 Graylog Stream",
       description:
-        "按相对时间范围搜索一个允许的 Stream。分页时请将首批结果的 from 和 to 固定后使用 search_stream_absolute 续查。",
+        `按相对时间范围搜索一个允许的 Stream。${windowLimits}分页时固定首批结果的 from 和 to，使用 search_stream_absolute 续查。${searchErrorHint}`,
       inputSchema: z.object({
         ...commonSearchSchema,
-        range_seconds: z.number().int().positive().optional().describe("相对时间范围（秒）。"),
+        range_seconds: z.number().int().positive().max(policy.maxRangeSeconds).optional()
+          .describe(`相对时间范围（秒），默认 ${policy.defaultRangeSeconds}。${windowLimits}`),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
@@ -123,7 +130,7 @@ function createServer(): McpServer {
     {
       title: "按绝对时间窗口搜索允许的 Graylog Stream",
       description:
-        "按绝对时间窗口 [from, to) 搜索一个允许的 Stream。优先用 next_offset 续查，达到偏移上限时可按 next_window_to 或 next_window_from 缩小窗口并重置 offset。",
+        `按绝对时间窗口 [from, to) 搜索一个允许的 Stream。${windowLimits}优先用 next_offset 续查，超过偏移上限时可用返回的 next_window_to 或 next_window_from 缩小窗口并重置 offset。${searchErrorHint}`,
       inputSchema: z.object({
         ...commonSearchSchema,
         from: z.string().describe("带时区的 ISO 8601 开始时间戳，例如 2026-08-14T10:00:00.000Z。"),

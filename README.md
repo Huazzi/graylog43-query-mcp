@@ -12,7 +12,7 @@ GET /api/search/universal/absolute
 ## 工具
 
 - `get_system_info`：验证连接并读取 Graylog 报告的版本。
-- `list_allowed_streams`：列出当前进程允许使用的逻辑 Stream。
+- `list_allowed_streams`：列出当前进程允许使用的逻辑 Stream 和当前 profile 的查询默认值与上限。
 - `search_stream` 按相对时间窗（`range_seconds`）查询一个允许的 Stream。
 - `search_stream_absolute` 按绝对时间窗（`from` 和 `to`）查询一个允许的 Stream。两个工具共用[字段、排序和分页参数](#搜索结果与分页)。
 
@@ -160,14 +160,28 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 | 非正式 | 90 分钟 | 72 小时 | 12 小时 | 500 |
 | 正式 | 1 小时 | 24 小时 | 2 小时 | 500 |
 
+`list_allowed_streams` 的 `search_policy` 返回当前 profile 的实际配置。时间窗字段为 `defaultRangeSeconds`、`maxRangeSeconds`、`maxWildcardRangeSeconds`，单位为秒。条数和偏移量字段为 `defaultLimit`、`maxLimit`、`maxOffset`。
+
 共同限制：
 
 - `offset` 最大为 1000。
 - 查询字符串最大为 1024 个字符。
 - Stream ID 由服务端根据 `stream_key` 映射，调用方不能传入或覆盖 Graylog `filter`。
 - 查询固定使用 `decorate=false`。
-- HTTP 超时为 20 秒；错误结果不会包含 Graylog 原始响应体，避免日志内容泄漏。
 - `search_stream_absolute` 按毫秒校验窗口（`to - from`），上限与相对查询一致。`from`/`to` 使用带时区的 ISO 8601 时间戳，且 `from` 必须早于 `to`。服务端允许最多 5 秒的未来时钟偏差。
+
+## 请求失败与重试
+
+系统信息和搜索每次 HTTP 尝试默认超时 20 秒。进程环境变量 `GRAYLOG_TIMEOUT_MS` 接受 1 至 120000 的整数毫秒值。下载导出使用 300 秒超时。
+
+| 错误 | 调用方处理 |
+|---|---|
+| HTTP 400 | 检查查询语法和参数。能识别结构化 Lucene 解析错误时，提示会给出固定语法摘要或有效的数字行列号。 |
+| HTTP 401 / 403 | 401 检查 Token 是否有效，403 检查当前 Token 的操作权限。 |
+| HTTP 429 / 5xx | 工具退避重试一次，默认等待 250 毫秒。`Retry-After` 可将等待延长至最多 2 秒。仍失败时按提示稍后再试或检查服务。 |
+| 超时、DNS 解析失败、连接被拒绝或断开、TLS 证书错误 | 按提示检查时间窗、网络、Graylog 地址、证书或服务状态。 |
+
+错误和日志只输出本地生成的提示。400 摘要最多读取 16 KiB 的上游 JSON，识别失败时提示检查语法和参数。原始响应体、查询文本和服务端自由文本均不输出。自动重试仅用于系统信息和搜索。
 
 ## 搜索结果与分页
 

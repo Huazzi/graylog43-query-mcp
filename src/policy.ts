@@ -125,12 +125,7 @@ function normalizeCommonSearch(profile: Profile, input: CommonSearchArguments): 
   if (!SEARCH_SORTS.includes(sort)) {
     throw new Error("sort must be asc or desc.");
   }
-  for (const name of ["max_response_bytes", "max_total_chars"] as const) {
-    const value = input[name];
-    if (value !== undefined && value !== 0 && (!Number.isSafeInteger(value) || value < MIN_POSITIVE_RESPONSE_BYTES)) {
-      throw new Error(`${name} must be 0 or an integer of at least ${MIN_POSITIVE_RESPONSE_BYTES}.`);
-    }
-  }
+  const maxResponseBytes = normalizeResponseBudget(input);
 
   return {
     streamKey: input.stream_key,
@@ -140,8 +135,18 @@ function normalizeCommonSearch(profile: Profile, input: CommonSearchArguments): 
     messageMaxChars,
     fields: [...new Set(fields)],
     sort,
-    maxResponseBytes: input.max_response_bytes ?? input.max_total_chars ?? DEFAULT_MAX_RESPONSE_BYTES,
+    maxResponseBytes,
   };
+}
+
+function normalizeResponseBudget(input: CommonSearchArguments): number {
+  for (const name of ["max_response_bytes", "max_total_chars"] as const) {
+    const value = input[name];
+    if (value !== undefined && value !== 0 && (!Number.isSafeInteger(value) || value < MIN_POSITIVE_RESPONSE_BYTES)) {
+      throw new Error(`${name} must be 0 or an integer of at least ${MIN_POSITIVE_RESPONSE_BYTES}.`);
+    }
+  }
+  return input.max_response_bytes ?? input.max_total_chars ?? DEFAULT_MAX_RESPONSE_BYTES;
 }
 
 export function normalizeSearch(profile: Profile, input: SearchArguments): NormalizedSearch {

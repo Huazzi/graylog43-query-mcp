@@ -59,6 +59,33 @@ test("both search modes validate projection, sort and budget before making a req
   }
 });
 
+test("both search modes report the first common validation error before checking the window", () => {
+  const stream_key = "tst_workflow";
+  const modes = [
+    { normalize: (input: Record<string, unknown>) => normalizeSearch("tst", { stream_key, range_seconds: 0, ...input }), window: /^range_seconds/ },
+    { normalize: (input: Record<string, unknown>) => normalizeAbsoluteSearch("tst", { stream_key, from: "", ...input }), window: /^from must be a valid/ },
+  ];
+  const invalidFields = [
+    ["stream_key", "prd_workflow", /^Stream/],
+    ["query", "x".repeat(1_025), /^query/],
+    ["limit", 0, /^limit/],
+    ["offset", -1, /^offset/],
+    ["message_max_chars", -1, /^message_max_chars/],
+    ["fields", [], /^fields/],
+    ["sort", "invalid", /^sort/],
+    ["max_response_bytes", 1, /^max_response_bytes/],
+    ["max_total_chars", 1, /^max_total_chars/],
+  ] as const;
+  for (const { normalize, window } of modes) {
+    const input = Object.fromEntries(invalidFields.map(([name, value]) => [name, value]));
+    for (const [name, , message] of invalidFields) {
+      assert.throws(() => normalize(input), { message });
+      delete input[name];
+    }
+    assert.throws(() => normalize(input), { message: window });
+  }
+});
+
 test("rejects streams from the other profile", () => {
   assert.throws(
     () => normalizeSearch("prd", { stream_key: "tst_precision" }),

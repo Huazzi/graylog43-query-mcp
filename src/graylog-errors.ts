@@ -2,6 +2,12 @@ const MAX_ERROR_BODY_BYTES = 16_384;
 const RETRY_DELAY_MS = 250;
 const MAX_RETRY_DELAY_MS = 2_000;
 
+export class RetryableExportError extends Error {
+  public constructor(message: string, public readonly retryAfterMs = 0) {
+    super(message);
+  }
+}
+
 export function retryDelay(response: Response): number | undefined {
   const { status } = response;
   if (status !== 429 && (status < 500 || status > 599)) return;
@@ -14,41 +20,43 @@ export function retryDelay(response: Response): number | undefined {
   return Number.isNaN(requestedMs) ? RETRY_DELAY_MS : Math.max(RETRY_DELAY_MS, requestedMs);
 }
 
-export function networkReason(error: unknown, depth = 0): string | undefined {
+type NetworkFailure = { reason: string; retryable: boolean };
+
+export function networkFailure(error: unknown, depth = 0): NetworkFailure | undefined {
   if (!(error instanceof Error) || depth >= 4) return;
   const code = (error as NodeJS.ErrnoException).code;
   if (error.name === "TimeoutError" || error.name === "AbortError") {
-    return "timed out. Narrow the time window or check Graylog availability";
+    return { reason: "timed out. Narrow the time window or check Graylog availability", retryable: true };
   }
   switch (code) {
     case "ETIMEDOUT":
     case "UND_ERR_CONNECT_TIMEOUT":
     case "UND_ERR_BODY_TIMEOUT":
     case "UND_ERR_HEADERS_TIMEOUT":
-      return `timed out (${code}). Narrow the time window or check Graylog availability`;
+      return { reason: `timed out (${code}). Narrow the time window or check Graylog availability`, retryable: true };
     case "ENOTFOUND":
     case "EAI_AGAIN":
     case "EAI_FAIL":
-      return `failed DNS resolution (${code}). Check the configured Graylog host and network`;
+      return { reason: `failed DNS resolution (${code}). Check the configured Graylog host and network`, retryable: code === "EAI_AGAIN" };
     case "ECONNREFUSED":
-      return "connection was refused (ECONNREFUSED). Check the Graylog host, port and service";
+      return { reason: "connection was refused (ECONNREFUSED). Check the Graylog host, port and service", retryable: true };
     case "ECONNRESET":
     case "UND_ERR_SOCKET":
-      return `connection was closed (${code}). Check the network and Graylog availability`;
+      return { reason: `connection was closed (${code}). Check the network and Graylog availability`, retryable: true };
     case "CERT_HAS_EXPIRED":
     case "DEPTH_ZERO_SELF_SIGNED_CERT":
     case "SELF_SIGNED_CERT_IN_CHAIN":
     case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
     case "ERR_TLS_CERT_ALTNAME_INVALID":
-      return `TLS certificate validation failed (${code}). Check the Graylog certificate and hostname`;
+      return { reason: `TLS certificate validation failed (${code}). Check the Graylog certificate and hostname`, retryable: false };
   }
   if (error instanceof AggregateError) {
     for (const cause of error.errors.slice(0, 4)) {
-      const reason = networkReason(cause, depth + 1);
-      if (reason) return reason;
+      const failure = networkFailure(cause, depth + 1);
+      if (failure) return failure;
     }
   }
-  return networkReason(error.cause, depth + 1);
+  return networkFailure(error.cause, depth + 1);
 }
 
 export function discardBody(response: Response): void {

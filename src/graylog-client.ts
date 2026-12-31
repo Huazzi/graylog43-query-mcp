@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { DEFAULT_TIMEOUT_MS, type ServerConfig } from "./config.js";
-import { discardBody, httpError, networkReason, retryDelay } from "./graylog-errors.js";
+import { discardBody, httpError, networkFailure, retryDelay, RetryableExportError } from "./graylog-errors.js";
 import { createLogger, type Logger } from "./logger.js";
 import { POLICIES, type NormalizedAbsoluteSearch, type NormalizedSearch, type StreamKey } from "./policy.js";
 import { mapSearchResponse, type GraylogSearchResponse, type SearchResult } from "./search-results.js";
@@ -20,11 +20,15 @@ export type ExportQuery = {
 };
 
 export class GraylogClient {
+  readonly #authorization: string;
+
   public constructor(
     private readonly config: ServerConfig,
     private readonly fetchImpl: FetchFunction = fetch,
     private readonly logger: Logger = createLogger(),
-  ) {}
+  ) {
+    this.#authorization = `Basic ${Buffer.from(`${config.token}:token`).toString("base64")}`;
+  }
 
   public async getSystemInfo(): Promise<{ profile: string; version: string | null }> {
     const response = await this.getJson<Record<string, unknown>>("api/system");
@@ -78,7 +82,11 @@ export class GraylogClient {
 
   public async probeExport(query: ExportQuery): Promise<void> {
     const response = await this.requestStream(this.buildExportUrl({ ...query, limit: 1 }));
-    await response.body?.cancel();
+    try {
+      await response.body?.cancel();
+    } catch {
+      throw new Error("Graylog export probe could not close the response body.");
+    }
   }
 
   private buildExportUrl(query: ExportQuery & { limit?: number }): URL {
@@ -122,7 +130,7 @@ export class GraylogClient {
     try {
       return (await response.json()) as T;
     } catch (error) {
-      const reason = networkReason(error);
+      const reason = networkFailure(error)?.reason;
       if (reason) throw this.failNetwork(url, "response", reason);
       this.logger.warn("Graylog returned an invalid JSON response.", { path: url.pathname });
       throw new Error("Graylog returned an invalid JSON response.");
@@ -132,7 +140,6 @@ export class GraylogClient {
   private async request(url: URL, options: RequestOptions = {}): Promise<Response> {
     const label = options.export ? "export" : "request";
     const timeoutMs = options.export ? 300_000 : this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const authorization = `Basic ${Buffer.from(`${this.config.token}:token`).toString("base64")}`;
     const startedAt = Date.now();
     const timing = (status?: number) => ({ path: url.pathname, status, took_ms: Date.now() - startedAt });
 
@@ -143,16 +150,18 @@ export class GraylogClient {
         response = await this.fetchImpl(url, {
           headers: {
             Accept: "application/json",
-            Authorization: authorization,
+            Authorization: this.#authorization,
             "X-Requested-By": "graylog43-query-mcp",
           },
           signal,
         });
       } catch (error) {
-        const reason = signal.aborted
+        const timedOut = signal.aborted;
+        const failure = timedOut ? undefined : networkFailure(error);
+        const reason = timedOut
           ? `timed out after ${timeoutMs} ms. Narrow the time window or check Graylog availability`
-          : networkReason(error);
-        throw this.failNetwork(url, label, reason ?? "failed before receiving a response. Check connectivity");
+          : failure?.reason ?? "failed before receiving a response. Check connectivity";
+        throw this.failNetwork(url, label, reason, options.export && failure?.retryable !== false);
       }
 
       if (response.ok) {
@@ -165,17 +174,20 @@ export class GraylogClient {
         ...timing(response.status), attempt, retry_ms: waitMs,
       });
       if (waitMs === undefined) {
-        throw await httpError(response, label, options.queryErrors === true, attempt > 1);
+        const exportDelay = options.export ? retryDelay(response) : undefined;
+        const error = await httpError(response, label, options.queryErrors === true, attempt > 1);
+        if (exportDelay !== undefined) throw new RetryableExportError(error.message, exportDelay);
+        throw error;
       }
       discardBody(response);
       await delay(waitMs);
     }
   }
 
-  private failNetwork(url: URL, label: string, reason: string): Error {
+  private failNetwork(url: URL, label: string, reason: string, retryable = false): Error {
     const message = `Graylog ${label} ${reason}.`;
     this.logger.warn(message, { path: url.pathname });
-    return new Error(message);
+    return retryable ? new RetryableExportError(message) : new Error(message);
   }
 
   private async requestStream(url: URL): Promise<Response> {

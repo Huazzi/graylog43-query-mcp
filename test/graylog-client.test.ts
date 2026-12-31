@@ -97,6 +97,26 @@ test("search uses the fixed JSON endpoint, Stream filter, and field allowlist", 
   assert.equal(JSON.stringify(result).includes("must-not-leak"), false);
 });
 
+test("client reads the token once and sends the cached Basic header on each request", async () => {
+  const config = makeConfig();
+  let reads = 0;
+  const client = new GraylogClient({
+    ...config,
+    get token() {
+      reads += 1;
+      return config.token;
+    },
+  }, async (_input, init) => {
+    const expected = `Basic ${Buffer.from(`${config.token}:token`).toString("base64")}`;
+    assert.ok(new Headers(init?.headers).get("Authorization") === expected);
+    return Response.json({ version: "4.3.0" });
+  });
+  assert.equal(reads, 1);
+  await client.getSystemInfo();
+  await client.getSystemInfo();
+  assert.equal(reads, 1);
+});
+
 test("absolute search requests an ascending prefix with from/to and returns only the requested page", async () => {
   const rows = Array.from({ length: 27 }, (_, i) => ({ message: `row ${i}` }));
   let capturedUrl: URL | undefined;

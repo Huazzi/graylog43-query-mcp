@@ -145,10 +145,10 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 行为说明：
 
 - 输出为 JSON Lines（每行一条消息），默认导出**全字段**（含 `_id`、自定义字段）。
-- 先探测一次导出接口确认可用，再分块下载；每个分块独立请求。
-- 按 `_id` 跨分块去重；重复执行是幂等的（同 `--out` 会覆盖写，不会产生重复条目）。
-- 完成时在 **stdout** 输出一行 JSON 摘要 `{"file","total","deduped","windows"}`，供自动化/agent 读取；进度日志走 stderr。
-- 下载先写入同目录的 `.part` 文件，完整写入后才改名为目标文件。进程被强制终止时可能留下 `.part`；确认没有其他下载在运行后，可清理该文件再重试。
+- 先探测一次导出接口确认可用，再分块下载。每个分块先流式写入目标目录下的私有暂存目录，成功读完后才解析、去重并追加到输出。
+- 去重索引在整个下载期间保留最近登记的 65536 个不同字符串 `_id`，每个 ID 最多 256 个 UTF-16 代码单元。索引跨相邻分块，按登记顺序淘汰，命中时不刷新顺序。已淘汰的 ID、过长的 ID、缺失或非字符串的 ID 对应的记录会照常写入。`--no-dedup` 会写入所有记录。
+- 完成时在 **stdout** 输出一行 JSON 摘要 `{"file","total","deduped","windows"}`，供自动化读取。设 `GRAYLOG_LOG_LEVEL=info` 可在 **stderr** 查看已完成分块数、总分块数、累计写入和去重条数。
+- 输出先排他创建同目录的 `.part` 文件，完整写入后才原子改名为目标文件。失败时清理临时文件并保留已有目标文件。进程被强制终止时可能留下 `.part` 和 `.graylog-download-*` 暂存目录，确认没有其他下载在运行后可清理再重试。
 - 下载的是完整原始消息，可能含敏感自定义字段，请按公司规范存放。
 
 首次使用前建议在你的 Graylog 实例上验证导出接口（本仓库测试未覆盖真实实例）：先跑一个很短的 `--from/--to` 范围试一次，确认 `format=json` 返回 JSON Lines。
@@ -166,16 +166,20 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 |---|---|
 | `default_range_seconds`、`max_range_seconds`、`max_wildcard_range_seconds` | 默认相对窗口、通用窗口上限、独立通配符窗口上限，均以秒计 |
 | `default_limit`、`max_limit`、`max_offset` | 默认返回条数、条数上限、偏移上限 |
-| `default_message_max_chars`、`max_message_max_chars` | 单消息字段的默认字符预算与上限 |
-| `default_max_response_bytes` | 整页工具结果的默认 UTF-8 字节预算 |
+| `default_message_max_chars`、`max_message_max_chars` | 单消息字段的默认字符预算 8192，上限 100000 |
+| `default_max_response_bytes` | 整页工具结果的默认 UTF-8 字节预算 180000 |
 
-共同限制：
+`tools/list` 的 `inputSchema` 用 `minimum`、`maximum` 和 `default` 标明以下整数参数的闭区间与默认值。
 
-- `offset` 最大为 1000。
-- 查询字符串最大为 1024 个字符。
+- `search_stream` 的 `range_seconds` 为 1 到 `max_range_seconds`，默认 `default_range_seconds`。
+- 两个搜索工具的 `limit` 为 1 到 `max_limit`，默认 `default_limit`。`offset` 为 0 到 `max_offset`（当前为 1000），默认 0。
+
+两个搜索工具还遵循以下规则。
+
+- `query` 最多 1024 个字符，省略或留空时默认为 `*`。独立的 `*`、`*:*` 或 `field:*` 受 `max_wildcard_range_seconds` 限制。超限时可拆成相邻的绝对窗口或增加具体条件。
 - Stream ID 由服务端根据 `stream_key` 映射，调用方不能传入或覆盖 Graylog `filter`。
 - 查询固定使用 `decorate=false`。
-- `search_stream_absolute` 按毫秒校验窗口（`to - from`），上限与相对查询一致。`from`/`to` 使用带时区的 ISO 8601 时间戳，且 `from` 必须早于 `to`。服务端允许最多 5 秒的未来时钟偏差。
+- `search_stream_absolute` 使用左闭右开窗口 `[from, to)`，按毫秒校验 `to - from`，上限与相对查询一致。`from`/`to` 使用带时区的 ISO 8601 时间戳，且 `from` 必填并早于 `to`。`to` 默认为当前时间。服务端允许最多 5 秒的未来时钟偏差。
 
 ## 请求失败与重试
 
@@ -188,7 +192,9 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 | HTTP 429 / 5xx | 工具最多退避重试一次，默认等待 250 毫秒。`Retry-After` 要求等待超过 2 秒时直接返回错误，请稍后再试或检查服务。 |
 | 超时、DNS 解析失败、连接被拒绝或断开、TLS 证书错误 | 按提示检查时间窗、网络、Graylog 地址、证书或服务状态。 |
 
-错误和日志只输出本地生成的提示。400 摘要最多读取 16 KiB 的上游 JSON，识别失败时提示检查语法和参数。原始响应体、查询文本和服务端自由文本均不输出。自动重试仅用于系统信息和搜索。
+错误和日志只输出本地生成的提示。400 摘要最多读取 16 KiB 的上游 JSON，识别失败时提示检查语法和参数。原始响应体、查询文本和服务端自由文本均不输出。
+
+下载分块最多尝试 3 次。遇到可重试的请求失败、读流中断、HTTP 429 或 5xx 时，分别等待 250 和 500 毫秒后重试。有效的 `Retry-After` 可延长等待，要求超过 2 秒时直接报错。其他 HTTP 错误、已识别的证书错误与非临时 DNS 错误、无响应体、非法 NDJSON 和本地文件操作错误均立即失败。导出探测只请求一次，分块重试由下载层统一处理。
 
 ## 搜索结果与分页
 

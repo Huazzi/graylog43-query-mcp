@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 /// <reference types="node" />
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, mkdtemp, open, rename, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import { loadConfig } from "./config.js";
 import { GraylogClient, type ExportQuery } from "./graylog-client.js";
+import { RetryableExportError } from "./graylog-errors.js";
 import { createLogger, type Logger } from "./logger.js";
 import { allowedStreamKeys, type Profile, type StreamKey } from "./policy.js";
 
 const DEFAULT_CHUNK_MINUTES = 60;
+const RECENT_ID_LIMIT = 65_536;
+const MAX_ID_LENGTH = 256;
+const WRITE_BATCH_CHARS = 65_536;
+const MAX_WINDOW_ATTEMPTS = 3;
+const INITIAL_WINDOW_BACKOFF_MS = 250;
 
 type DownloadArgs = {
   profile: Profile;
@@ -70,7 +77,7 @@ export function parseArgs(argv: string[]): DownloadArgs {
   }
 
   if (positionals.length > 2) {
-    throw new Error(`Unexpected argument: ${positionals[2]}.`);
+    throw new Error("Unexpected argument after profile and stream.");
   }
 
   const profileFlag = values.get("profile");
@@ -168,42 +175,120 @@ export function resolveStreamKey(profile: Profile, stream: string): StreamKey {
 }
 
 export function chunkWindows(fromMs: number, toMs: number, chunkMs: number): Array<{ from: string; to: string }> {
-  const windows: Array<{ from: string; to: string }> = [];
-  for (let start = fromMs; start < toMs; start += chunkMs) {
-    const end = Math.min(start + chunkMs, toMs);
-    windows.push({ from: new Date(start).toISOString(), to: new Date(end).toISOString() });
-  }
-  return windows;
+  return [...iterateWindows(fromMs, toMs, chunkMs)];
 }
 
-export async function* readNdJsonLines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const reader = stream.getReader();
+function* iterateWindows(fromMs: number, toMs: number, chunkMs: number) {
+  for (let start = fromMs; start < toMs; start += chunkMs) {
+    const end = Math.min(start + chunkMs, toMs);
+    yield { from: new Date(start).toISOString(), to: new Date(end).toISOString() };
+  }
+}
+
+export async function* readNdJsonLines(
+  stream: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>,
+): AsyncGenerator<string> {
+  const chunks = "getReader" in stream ? readExportBytes(stream) : stream;
   const decoder = new TextDecoder();
   let buffer = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true });
-      let newline = buffer.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        if (line !== "") {
-          yield line;
-        }
-        newline = buffer.indexOf("\n");
-      }
+  for await (const bytes of chunks) {
+    buffer += decoder.decode(bytes, { stream: true });
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line !== "") yield line;
+      newline = buffer.indexOf("\n");
     }
-    const remainder = buffer.trim();
-    if (remainder !== "") {
-      yield remainder;
+  }
+  const remainder = (buffer + decoder.decode()).trim();
+  if (remainder !== "") yield remainder;
+}
+
+async function* readExportBytes(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read().catch(() => {
+        throw new RetryableExportError("Graylog export response was interrupted while reading.");
+      });
+      if (done) return;
+      yield value;
     }
   } finally {
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+class RecentIds {
+  private readonly ids = new Set<string>();
+  private readonly fifo: string[] = [];
+  private next = 0;
+
+  public isDuplicate(id: unknown): boolean {
+    if (typeof id !== "string" || id.length > MAX_ID_LENGTH) return false;
+    // Copy only the ID, preserving UTF-16 code units even for lone surrogates.
+    const key = Buffer.from(id, "utf16le").toString("base64");
+    if (this.ids.has(key)) return true;
+
+    const oldest = this.fifo[this.next];
+    if (oldest !== undefined) this.ids.delete(oldest);
+    this.fifo[this.next] = key;
+    this.next = (this.next + 1) % RECENT_ID_LIMIT;
+    this.ids.add(key);
+    return false;
+  }
+}
+
+async function stageWindow(
+  client: GraylogClient, query: ExportQuery, stagePath: string, window: number, logger: Logger,
+): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const staged = await open(stagePath, "w", 0o600);
+      try {
+        const body = await client.exportMessages(query);
+        for await (const bytes of readExportBytes(body)) {
+          await staged.writeFile(bytes);
+        }
+      } finally {
+        await staged.close();
+      }
+      return;
+    } catch (error) {
+      if (!(error instanceof RetryableExportError) || attempt === MAX_WINDOW_ATTEMPTS) throw error;
+      const retryMs = Math.max(INITIAL_WINDOW_BACKOFF_MS * 2 ** (attempt - 1), error.retryAfterMs);
+      logger.warn("Retrying download chunk.", { window, attempt, retry_ms: retryMs, reason: error.message });
+      await delay(retryMs);
+    }
+  }
+}
+
+async function appendWindow(file: FileHandle, stagePath: string, seen: RecentIds | undefined) {
+  let total = 0;
+  let deduped = 0;
+  let batch = "";
+  for await (const line of readNdJsonLines(createReadStream(stagePath))) {
+    let id: unknown;
+    try {
+      id = (JSON.parse(line) as { _id?: unknown })._id;
+    } catch {
+      throw new Error("Graylog export returned an unexpected line; expected JSON Lines (NDJSON) messages.");
+    }
+    if (seen?.isDuplicate(id)) {
+      deduped += 1;
+      continue;
+    }
+    batch += `${line}\n`;
+    if (batch.length >= WRITE_BATCH_CHARS) {
+      await file.writeFile(batch);
+      batch = "";
+    }
+    total += 1;
+  }
+  if (batch !== "") await file.writeFile(batch);
+  return { total, deduped };
 }
 
 export async function downloadMessages(
@@ -222,48 +307,46 @@ export async function downloadMessages(
 
   await client.probeExport(queryForExport);
 
-  const windows = chunkWindows(fromMs, toMs, chunkMinutes * 60_000);
-  await mkdir(dirname(outPath), { recursive: true });
-
-  const seen = new Set<string>();
+  const chunkMs = chunkMinutes * 60_000;
+  const durationMs = toMs - fromMs;
+  const windows = durationMs <= 0 ? 0 : Math.ceil(durationMs / Math.min(chunkMs, durationMs));
+  const destination = dirname(outPath);
+  await mkdir(destination, { recursive: true });
+  const seen = dedup ? new RecentIds() : undefined;
+  let completed = 0;
   let total = 0;
   let deduped = 0;
-
-  async function* exportLines(): AsyncGenerator<string> {
-    for (const window of windows) {
-      const body = await client.exportMessages({ ...queryForExport, from: window.from, to: window.to });
-      for await (const line of readNdJsonLines(body)) {
-        let id: unknown;
-        try {
-          id = (JSON.parse(line) as { _id?: unknown })._id;
-        } catch {
-          throw new Error("Graylog export returned an unexpected line; expected JSON Lines (NDJSON) messages.");
-        }
-        if (dedup && typeof id === "string") {
-          if (seen.has(id)) {
-            deduped += 1;
-            continue;
-          }
-          seen.add(id);
-        }
-        yield `${line}\n`;
-        total += 1;
-      }
-      logger.info("Downloaded chunk.", { from: window.from, to: window.to });
-    }
-  }
 
   const partPath = `${outPath}.part`;
   const file = await open(partPath, "wx");
   try {
-    await pipeline(exportLines(), file.createWriteStream());
+    try {
+      const stageDir = await mkdtemp(join(destination, ".graylog-download-"));
+      try {
+        const stagePath = join(stageDir, "chunk.jsonl");
+        for (const window of iterateWindows(fromMs, toMs, chunkMs)) {
+          await stageWindow(client, { ...queryForExport, ...window }, stagePath, completed + 1, logger);
+          const appended = await appendWindow(file, stagePath, seen);
+          total += appended.total;
+          deduped += appended.deduped;
+          completed += 1;
+          logger.info("Downloaded chunk.", {
+            ...window, completed_windows: completed, total_windows: windows, total, deduped,
+          });
+        }
+      } finally {
+        await rm(stageDir, { recursive: true, force: true });
+      }
+    } finally {
+      await file.close();
+    }
     await rename(partPath, outPath);
   } catch (error) {
     await rm(partPath, { force: true });
     throw error;
   }
 
-  return { file: outPath, total, deduped, windows: windows.length };
+  return { file: outPath, total, deduped, windows };
 }
 
 function requireValue(values: Map<string, string>, key: string): string {
@@ -326,7 +409,6 @@ async function main(): Promise<void> {
     stream_key: args.streamKey,
     from: new Date(fromMs).toISOString(),
     to: new Date(toMs).toISOString(),
-    out: outPath,
     chunk_minutes: args.chunkMinutes,
   });
 
@@ -351,7 +433,9 @@ async function main(): Promise<void> {
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   main().catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = error instanceof Error && "syscall" in error && "code" in error
+      ? `Local download file operation failed (${error.code}).`
+      : error instanceof Error ? error.message : "Unexpected download error.";
     createLogger().error("Download failed.", { reason: message });
     process.exitCode = 1;
   });

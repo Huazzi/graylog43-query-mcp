@@ -102,13 +102,15 @@ async function queryErrorHint(response: Response): Promise<string | undefined> {
 
 function summarizeQueryError(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return;
-  const { type, line, column, message } = error as Record<string, unknown>;
+  const { type, line, column, message, details } = error as Record<string, unknown>;
   // QueryParseError and ApiError can echo query values in free-text fields.
   // Only bounded numeric positions and locally written descriptions reach the caller.
   const position = [["line", line], ["column", column]].flatMap(([name, value]) =>
     typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 2_147_483_647
       ? [`${name} ${value}`] : []).join(", ");
-  if (position && (type === "DetailedError" || type === undefined || type === "QueryParseError")) {
+  const hasDetailedErrorShape = (type === "DetailedError" || type === undefined)
+    && typeof message === "string" && Array.isArray(details);
+  if (position && (type === "QueryParseError" || hasDetailedErrorShape)) {
     return `Lucene query syntax error at ${position}. Check operators, quotes and parentheses.`;
   }
   if ((type === "ApiError" || type === "DetailedError") && typeof message === "string" &&

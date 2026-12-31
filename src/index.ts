@@ -88,7 +88,7 @@ function createServer(): McpServer {
     "list_allowed_streams",
     {
       title: "列出允许的 Graylog Stream",
-      description: "列出当前 profile 可用的逻辑 Stream 和 search_policy 中的查询默认值及上限。",
+      description: "列出当前 profile 可用的逻辑 Stream，以及 limits 中的查询默认值和上限。",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
@@ -98,7 +98,21 @@ function createServer(): McpServer {
         title: STREAM_METADATA[streamKey].title,
         environment: config.profile === "prd" ? "正式" : "非正式",
       }));
-      return toolResult({ profile: config.profile, streams, search_policy: policy });
+      return toolResult({
+        profile: config.profile,
+        streams,
+        limits: {
+          default_range_seconds: policy.defaultRangeSeconds,
+          max_range_seconds: policy.maxRangeSeconds,
+          max_wildcard_range_seconds: policy.maxWildcardRangeSeconds,
+          default_limit: policy.defaultLimit,
+          max_limit: policy.maxLimit,
+          max_offset: policy.maxOffset,
+          default_message_max_chars: DEFAULT_MESSAGE_MAX_CHARS,
+          max_message_max_chars: MAX_MESSAGE_MAX_CHARS,
+          default_max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        },
+      });
     },
   );
 

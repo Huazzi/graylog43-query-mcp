@@ -3,7 +3,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { POLICIES, type Profile } from "../src/policy.js";
+import {
+  DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MESSAGE_MAX_CHARS, MAX_MESSAGE_MAX_CHARS,
+  POLICIES, type Profile,
+} from "../src/policy.js";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -137,11 +140,22 @@ async function verifyTools(context: test.TestContext, profile: Profile): Promise
     arguments: {},
   }) as { content: Array<{ type: string; text: string }> };
   const payload = JSON.parse(called.content[0]?.text ?? "null") as {
-    profile: string; streams: Array<{ stream_key: string }>; search_policy: unknown;
+    profile: string; streams: Array<{ stream_key: string }>; limits: unknown;
   };
   assert.equal(payload.profile, profile);
   assert.deepEqual(payload.streams.map(({ stream_key }) => stream_key), [streamKey, `${profile}_workflow`]);
-  assert.deepEqual(payload.search_policy, policy);
+  assert.deepEqual(Object.keys(payload).sort(), ["limits", "profile", "streams"]);
+  assert.deepEqual(payload.limits, {
+    default_range_seconds: policy.defaultRangeSeconds,
+    max_range_seconds: policy.maxRangeSeconds,
+    max_wildcard_range_seconds: policy.maxWildcardRangeSeconds,
+    default_limit: policy.defaultLimit,
+    max_limit: policy.maxLimit,
+    max_offset: policy.maxOffset,
+    default_message_max_chars: DEFAULT_MESSAGE_MAX_CHARS,
+    max_message_max_chars: MAX_MESSAGE_MAX_CHARS,
+    default_max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+  });
   assert.doesNotMatch(JSON.stringify(payload), /test-(?:precision|workflow)-stream-id|test-token/);
 
   const getSystemInfo = () => rpc.request("tools/call", { name: "get_system_info", arguments: {} });

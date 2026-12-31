@@ -160,7 +160,14 @@ node dist/download.js tst precision --from 2026-08-14T10:00:00.000Z --to 2026-08
 | 非正式 | 90 分钟 | 72 小时 | 12 小时 | 500 |
 | 正式 | 1 小时 | 24 小时 | 2 小时 | 500 |
 
-`list_allowed_streams` 的 `search_policy` 返回当前 profile 的实际配置。时间窗字段为 `defaultRangeSeconds`、`maxRangeSeconds`、`maxWildcardRangeSeconds`，单位为秒。条数和偏移量字段为 `defaultLimit`、`maxLimit`、`maxOffset`。
+`list_allowed_streams` 返回 `profile`、`streams` 和 `limits`。其中 `limits` 提供当前 profile 的查询约束。
+
+| 字段 | 含义 |
+|---|---|
+| `default_range_seconds`、`max_range_seconds`、`max_wildcard_range_seconds` | 默认相对窗口、通用窗口上限、独立通配符窗口上限，均以秒计 |
+| `default_limit`、`max_limit`、`max_offset` | 默认返回条数、条数上限、偏移上限 |
+| `default_message_max_chars`、`max_message_max_chars` | 单消息字段的默认字符预算与上限 |
+| `default_max_response_bytes` | 整页工具结果的默认 UTF-8 字节预算 |
 
 共同限制：
 

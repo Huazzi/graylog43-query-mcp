@@ -9,9 +9,9 @@ export function retryDelay(response: Response): number | undefined {
   const header = response.headers.get("retry-after")?.trim();
   if (!header) return RETRY_DELAY_MS;
   const requestedMs = /^\d+$/.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now();
-  return Number.isNaN(requestedMs)
-    ? RETRY_DELAY_MS
-    : Math.min(MAX_RETRY_DELAY_MS, Math.max(RETRY_DELAY_MS, requestedMs));
+  // If the server requests a longer delay, let the caller retry later.
+  if (requestedMs > MAX_RETRY_DELAY_MS) return;
+  return Number.isNaN(requestedMs) ? RETRY_DELAY_MS : Math.max(RETRY_DELAY_MS, requestedMs);
 }
 
 export function networkReason(error: unknown, depth = 0): string | undefined {

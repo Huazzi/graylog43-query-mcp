@@ -227,6 +227,14 @@ test("classifies authentication, authorization and transient responses with boun
   });
   await assert.rejects(failure.getSystemInfo(), /HTTP 502\. Retried once/);
   assert.equal(failedAttempts, 2);
+
+  let deferredAttempts = 0;
+  const deferred = new GraylogClient(makeConfig(), async () => {
+    deferredAttempts++;
+    return new Response("private", { status: 429, headers: { "Retry-After": "30" } });
+  });
+  await assert.rejects(deferred.getSystemInfo(), /HTTP 429\. Graylog rate limit/);
+  assert.equal(deferredAttempts, 1);
 });
 
 test("classifies network errors without exposing messages or nested causes", async () => {
